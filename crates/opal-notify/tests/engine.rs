@@ -1,5 +1,6 @@
 //! The engine against a local relay.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1241,13 +1242,10 @@ async fn repeating_the_same_text_is_filtered_retroactively() {
     engine.stop().await;
 }
 
-/// A relay that connects but never answers: the notification is late, not
-/// lost.
-#[tokio::test]
-async fn a_stranger_is_shown_when_a_relay_never_answers() {
-    let f = Filtering::new().await;
+/// A relay that connects but never answers.
+async fn silent_relay() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let silent = format!("ws://{}", listener.local_addr().unwrap());
+    let url = format!("ws://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             tokio::spawn(async move {
@@ -1258,11 +1256,10 @@ async fn a_stranger_is_shown_when_a_relay_never_answers() {
             });
         }
     });
-    let engine = f.start(NotificationsConfig {
-        bootstrap_relays: vec![f.url.to_string(), silent],
-        ..Default::default()
-    });
-    // Your follows are known (from the other relay), so strangers are judged.
+    url
+}
+
+async fn until_follows_known(engine: &NotifyEngine) {
     for _ in 0..400 {
         let st = engine.status().await;
         if st.synced && st.filter.follows == 1 {
@@ -1271,10 +1268,77 @@ async fn a_stranger_is_shown_when_a_relay_never_answers() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(engine.status().await.filter.follows, 1);
+}
+
+/// A relay that connects but never answers: the notification is late, not
+/// lost.
+#[tokio::test]
+async fn a_stranger_is_shown_when_a_relay_never_answers() {
+    let f = Filtering::new().await;
+    let silent = silent_relay().await;
+    let engine = f.start(NotificationsConfig {
+        bootstrap_relays: vec![f.url.to_string(), silent],
+        ..Default::default()
+    });
+    // Your follows are known (from the other relay), so strangers are judged.
+    until_follows_known(&engine).await;
     let mut events = engine.subscribe();
     let id = f.mention(&Keys::generate(), "hello").await.to_hex();
     until("shown anyway", || f.shown() == vec![id.clone()]).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(announced(&mut events), vec![id]);
+    engine.stop().await;
+}
+
+/// More strangers at once than the filter can look up: the ones there's no
+/// room for are shown right away, and nobody's notification is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crowd_of_strangers_is_shown_when_scoring_is_full() {
+    let f = Filtering::new().await;
+    // Connects but never answers, so every lookup takes as long as it can.
+    let silent = silent_relay().await;
+    let engine = f.start(NotificationsConfig {
+        bootstrap_relays: vec![f.url.to_string(), silent],
+        ..Default::default()
+    });
+    until_follows_known(&engine).await;
+    let mut events = engine.subscribe();
+    let me = f.me.public_key();
+    let started = std::time::Instant::now();
+    let mut sent = HashSet::new();
+    let mut publisher = connected(&f.url).await;
+    for i in 0..120 {
+        // The relay takes 60 notes a minute from one connection.
+        if i % 50 == 49 {
+            publisher = connected(&f.url).await;
+        }
+        let ev = tagged(
+            &Keys::generate(),
+            Kind::TextNote,
+            &format!("hello {i}"),
+            &me,
+            vec![],
+        );
+        sent.insert(ev.id.to_hex());
+        publish(&publisher, ev).await;
+    }
+    // At most 64 wait in the queue, and 20 are being looked up.
+    until("some shown at once", || {
+        f.store.list(&f.account(), 200, None).unwrap().len() >= 30
+    })
+    .await;
+    let first = started.elapsed();
+    let mut new = vec![];
+    for _ in 0..200 {
+        new.extend(announced(&mut events));
+        if new.len() >= sent.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(new.len(), sent.len(), "each popped up once");
+    assert_eq!(new.into_iter().collect::<HashSet<_>>(), sent);
+    assert!(first < Duration::from_secs(8), "before the hold ran out");
+    assert!(f.filtered().is_empty());
     engine.stop().await;
 }

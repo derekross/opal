@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use crate::classify::{NotifType, Notification, classify};
 use crate::store::{CHECKING, NotifyStore};
 use crate::trust::{
-    FilterSettings, FilterStatus, Found as Looked, Graph, Judged, Lookups, Reason, ScoreJob, Trust,
+    FilterSettings, FilterStatus, Found as Looked, Graph, Judged, Lookups, Reason, Trust,
 };
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -36,6 +36,10 @@ const PROFILE_TTL_SECS: u64 = 86_400;
 /// How long a stranger's notification waits for a spam score before it is
 /// shown without one.
 const HOLD: Duration = Duration::from_secs(8);
+/// How many notifications may wait for a score at once; more are shown.
+const MOST_HELD: usize = 200;
+/// Events one relay may send when asked for a few of your own lists.
+const MOST_OWN_LISTS: usize = 200;
 const FEED_SUB: &str = "opal-notify";
 /// Returned by [`NotifyEngine::set_muted`] when the key is needed and Opal is
 /// locked. The API matches on "passphrase" to ask for it.
@@ -983,17 +987,12 @@ impl Runner {
             .trust
             .judge(&key, text, signal.map(Reason::as_str), &self.filter);
         if judged == Judged::Unscored || (text && self.scored_stranger(&key)) {
-            if self.trust.wants_score(&key, now)
-                && let Some(l) = &self.lookups
+            self.look_up(author, Some(&event), now);
+            // Looked up a moment ago without an answer, or too many are
+            // waiting already: don't hold it back.
+            if judged == Judged::Unscored
+                && (!self.trust.is_pending(&key) || self.held.len() >= MOST_HELD)
             {
-                let job = ScoreJob {
-                    author,
-                    note: Some(event.clone()),
-                };
-                l.score(job, true);
-            }
-            // Looked up a moment ago without an answer: don't wait again.
-            if judged == Judged::Unscored && !self.trust.is_pending(&key) {
                 judged = Judged::Show;
             }
         }
@@ -1047,6 +1046,19 @@ impl Runner {
             }
             self.release(|_| false);
             self.rejudge();
+        }
+    }
+
+    /// Have an author scored if they're due, with the note that raised the
+    /// question when a popup may be waiting for it. When the queue is full
+    /// they stay unscored, and are asked about again on a later occasion.
+    fn look_up(&mut self, author: PublicKey, note: Option<&Event>, now: u64) {
+        let key = author.to_bytes();
+        if let Some(l) = &self.lookups
+            && self.trust.wants_score(&key, now)
+            && !l.score(author, note)
+        {
+            self.trust.not_looked_up(&key);
         }
     }
 
@@ -1148,15 +1160,15 @@ impl Runner {
     /// Judge everything listed again: your network, a score or the settings
     /// changed. Never pops anything up.
     fn rejudge(&mut self) {
-        let held: HashSet<&str> = self
+        let held: HashSet<String> = self
             .held
             .iter()
-            .map(|h| h.notification.id.as_str())
+            .map(|h| h.notification.id.clone())
             .collect();
         let rows = self.store.judgeable(&self.me_hex).unwrap_or_default();
         let now = Timestamp::now().as_secs();
         let mut changed: Vec<(String, Option<&'static str>)> = vec![];
-        for r in rows.into_iter().filter(|r| !held.contains(r.id.as_str())) {
+        for r in rows.into_iter().filter(|r| !held.contains(&r.id)) {
             let Ok(pk) = PublicKey::from_hex(&r.author) else {
                 continue;
             };
@@ -1164,17 +1176,8 @@ impl Runner {
             let judged =
                 self.trust
                     .judge(&key, is_text(r.ntype), r.signal.as_deref(), &self.filter);
-            if judged == Judged::Unscored
-                && let Some(l) = &self.lookups
-                && self.trust.wants_score(&key, now)
-            {
-                l.score(
-                    ScoreJob {
-                        author: pk,
-                        note: None,
-                    },
-                    false,
-                );
+            if judged == Judged::Unscored {
+                self.look_up(pk, None, now);
             }
             let filtered = match judged {
                 Judged::Filter(reason) => Some(reason.as_str()),
@@ -1286,16 +1289,20 @@ impl Runner {
 /// The SDK drops events with more than 2,000 tags without a word (the
 /// relay's EOSE still arrives), so a long mute list would look like none.
 /// Lift that for your own lists; everything else keeps the defaults.
-///
-/// With `keys`, it answers NIP-42 AUTH: outbox relays such as Haven only
-/// take your lists from you, and some relays only serve them to you.
-pub(crate) fn client_builder() -> ClientBuilder {
+pub(crate) fn relay_limits() -> RelayLimits {
     let mut limits = RelayLimits::default();
     limits.events = limits
         .events
         .set_max_num_tags_per_kind(Kind::MuteList, None)
         .set_max_num_tags_per_kind(Kind::RelayList, None);
-    Client::builder().relay_limits(limits)
+    limits
+}
+
+/// Given an authenticator, the client answers NIP-42 AUTH: outbox relays such
+/// as Haven only take your lists from you, and some relays only serve them
+/// to you.
+fn client_builder() -> ClientBuilder {
+    Client::builder().relay_limits(relay_limits())
 }
 
 /// Answers NIP-42 AUTH with the account key while Opal is unlocked, so
@@ -1439,17 +1446,21 @@ pub(crate) async fn fetch_each(
     filter: &Filter,
 ) -> Vec<(RelayUrl, Vec<Event>)> {
     let asks = relays.iter().map(|url| async move {
-        let evs = tokio::time::timeout(
+        let mut evs: Vec<Event> = vec![];
+        let done = ask_until_eose(
+            client,
+            url,
+            vec![filter.clone()],
+            MOST_OWN_LISTS,
             CONNECT_WAIT + FETCH_TIMEOUT,
-            ask_until_eose(client, url, filter.clone()),
+            |e| {
+                if e.pubkey == me && evs.iter().all(|h| h.id != e.id) && e.verify().is_ok() {
+                    evs.push(e);
+                }
+            },
         )
-        .await
-        .ok()??;
-        let evs = evs
-            .into_iter()
-            .filter(|e| e.pubkey == me && e.verify().is_ok())
-            .collect();
-        Some((url.clone(), evs))
+        .await;
+        done.then(|| (url.clone(), evs))
     });
     futures::future::join_all(asks)
         .await
@@ -1458,41 +1469,78 @@ pub(crate) async fn fetch_each(
         .collect()
 }
 
+/// Ask one relay, handing each event to `keep` as it arrives; true if the
+/// relay finished its answer (EOSE) within `wait`. Nothing is collected
+/// here, so `keep` decides what stays in memory: it has to check what it is
+/// given and bound what it retains. A relay that sends more than `most`
+/// events is cut off, whatever limit the filters asked it for.
+///
 /// Relies on the default `verify_subscriptions: false`: with it on, the SDK
 /// would drop every EVENT for this REQ id it didn't register itself, which
 /// would also look like "EOSE, nothing there".
 pub(crate) async fn ask_until_eose(
     client: &Client,
     url: &RelayUrl,
-    filter: Filter,
-) -> Option<Vec<Event>> {
-    client.add_relay(url).await.ok()?;
-    let relay = client.relay(url).await.ok()??;
-    relay.try_connect().timeout(CONNECT_WAIT).await.ok()?;
-    let mut notes = relay.notifications();
+    filters: Vec<Filter>,
+    most: usize,
+    wait: Duration,
+    keep: impl FnMut(Event) + Send,
+) -> bool {
+    if client.add_relay(url).await.is_err() {
+        return false;
+    }
+    let Ok(Some(relay)) = client.relay(url).await else {
+        return false;
+    };
     let id = SubscriptionId::generate();
-    relay
-        .send_msg(ClientMessage::req(id.clone(), vec![filter.clone()]))
+    let done = tokio::time::timeout(wait, read_answer(&relay, &id, filters, most, keep))
         .await
-        .ok()?;
-    let mut evs = Vec::new();
+        .unwrap_or(false);
+    // Also when it was cut off or timed out, so it stops sending.
+    let _ = relay.send_msg(ClientMessage::close(id)).await;
+    done
+}
+
+/// See [`ask_until_eose`].
+async fn read_answer(
+    relay: &Relay,
+    id: &SubscriptionId,
+    filters: Vec<Filter>,
+    most: usize,
+    mut keep: impl FnMut(Event) + Send,
+) -> bool {
+    if relay.try_connect().timeout(CONNECT_WAIT).await.is_err() {
+        return false;
+    }
+    let mut notes = relay.notifications();
+    let req = || ClientMessage::req(id.clone(), filters.clone());
+    if relay.send_msg(req()).await.is_err() {
+        return false;
+    }
+    let mut received = 0;
     let mut auth_retried = false;
     // AUTH may be accepted before the relay closes the REQ that needed it.
     let mut authed = false;
-    let done = loop {
+    loop {
         match notes.next().await {
             Some(RelayNotification::Message { message }) => match *message {
                 RelayMessage::Event {
                     subscription_id,
                     event,
-                } if *subscription_id == id => evs.push(event.into_owned()),
-                RelayMessage::EndOfStoredEvents(sid) if *sid == id => break true,
+                } if *subscription_id == *id => {
+                    received += 1;
+                    if received > most {
+                        break false;
+                    }
+                    keep(event.into_owned());
+                }
+                RelayMessage::EndOfStoredEvents(sid) if *sid == *id => break true,
                 // Answer AUTH once and ask again; the SDK only does that for
                 // subscriptions it made itself.
                 RelayMessage::Closed {
                     subscription_id,
                     message,
-                } if *subscription_id == id => {
+                } if *subscription_id == *id => {
                     if auth_retried || !message.starts_with("auth-required:") {
                         break false;
                     }
@@ -1500,12 +1548,7 @@ pub(crate) async fn ask_until_eose(
                     if !authed && !wait_authenticated(&mut notes).await {
                         break false;
                     }
-                    evs.clear();
-                    if relay
-                        .send_msg(ClientMessage::req(id.clone(), vec![filter.clone()]))
-                        .await
-                        .is_err()
-                    {
+                    if relay.send_msg(req()).await.is_err() {
                         break false;
                     }
                 }
@@ -1518,9 +1561,7 @@ pub(crate) async fn ask_until_eose(
             Some(_) => {}
             None => break false,
         }
-    };
-    let _ = relay.send_msg(ClientMessage::close(id)).await;
-    done.then_some(evs)
+    }
 }
 
 /// Wait for the relay to accept our AUTH (the client answers the challenge

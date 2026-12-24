@@ -62,6 +62,8 @@ pub struct Notification {
 }
 
 const DETAIL_MAX: usize = 280;
+/// A longer picture link isn't kept: the note's author picks its length.
+const MEDIA_URL_MAX: usize = 2048;
 
 /// `None` if the event isn't something we notify about.
 pub fn classify(ev: &Event, me: &PublicKey) -> Option<Notification> {
@@ -111,7 +113,7 @@ pub fn classify(ev: &Event, me: &PublicKey) -> Option<Notification> {
             };
             (
                 truncate(&collapse(&tidy_refs(&text)), DETAIL_MAX),
-                media,
+                media.filter(|url| url.len() <= MEDIA_URL_MAX),
                 None,
             )
         }

@@ -7,7 +7,8 @@
 //! Lookups use their own connections, so what they fetch can't crowd out
 //! (or be taken for) notifications.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nm_trust::nspam::{Classifier, NoteInput};
@@ -19,7 +20,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::engine::{CONNECT_WAIT, ask_until_eose, client_builder, fetch_each};
+use crate::engine::{CONNECT_WAIT, ask_until_eose, fetch_each, relay_limits};
 use crate::store::{NotifyStore, TrustList};
 
 /// A public key's bytes.
@@ -45,6 +46,22 @@ const SCORE_CONNECT: Duration = Duration::from_secs(2);
 const SCORE_FETCH: Duration = Duration::from_secs(4);
 /// Authors looked up in one go.
 const SCORE_BATCH: usize = 10;
+
+// Relays and strangers decide how much they send, so everything kept from
+// them has a bound of its own.
+
+/// Events one relay may send for one request about [`AUTHORS_PER_REQ`]
+/// people's lists or reports; past that it counts as not answering.
+const MOST_LIST_EVENTS: usize = 1000;
+/// The same for the notes of a [`SCORE_BATCH`].
+const MOST_NOTE_EVENTS: usize = 2 * SCORE_BATCH * NOTES_SCORED;
+/// Authors waiting to be scored, in each queue.
+const SCORE_QUEUE: usize = 64;
+/// How much of a note's text, and of its tags, is scored (bytes).
+const NOTE_PART_MAX: usize = 32 * 1024;
+/// The longest message a lookup takes from a relay. Relays rarely accept
+/// events a quarter of this size.
+const MESSAGE_MAX: u32 = 2 * 1024 * 1024;
 
 /// The filter's settings, as the running engine takes them.
 #[derive(Debug, Clone, PartialEq)]
@@ -335,6 +352,11 @@ impl Trust {
         self.pending.contains(author)
     }
 
+    /// There was no room to look them up after all.
+    pub fn not_looked_up(&mut self, author: &Key) {
+        self.pending.remove(author);
+    }
+
     pub fn scored(&mut self, author: Key, score: Option<Scored>) {
         self.pending.remove(&author);
         if self.checked.len() > 20_000 {
@@ -367,10 +389,73 @@ pub(crate) enum Found {
     Scores(Vec<(Key, Option<Scored>)>),
 }
 
-pub(crate) struct ScoreJob {
-    pub author: PublicKey,
+struct ScoreJob {
+    author: PublicKey,
     /// The note that raised the question, in case relays have no others.
-    pub note: Option<Event>,
+    note: Option<(NoteKey, NoteInput)>,
+}
+
+/// Sorts an author's notes by age.
+type NoteKey = (Timestamp, EventId);
+
+/// What the model needs of a note, cut to [`NOTE_PART_MAX`].
+fn note_input(e: &Event) -> (NoteKey, NoteInput) {
+    let mut end = e.content.len().min(NOTE_PART_MAX);
+    while !e.content.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut room = NOTE_PART_MAX;
+    let tags = e.tags.iter().map(|t| t.as_slice()).take_while(|t| {
+        // The strings themselves take memory too, even empty ones.
+        let size: usize = t.iter().map(|s| s.len() + size_of::<String>()).sum();
+        let fits = size <= room;
+        room = room.saturating_sub(size);
+        fits
+    });
+    let note = NoteInput {
+        content: e.content[..end].to_string(),
+        tags: tags.map(<[String]>::to_vec).collect(),
+        created_at: e.created_at.as_secs() as i64,
+    };
+    ((e.created_at, e.id), note)
+}
+
+/// Each author's latest [`NOTES_SCORED`] notes.
+struct Notes(HashMap<PublicKey, BTreeMap<NoteKey, NoteInput>>);
+
+impl Notes {
+    fn add(&mut self, author: &PublicKey, (key, note): (NoteKey, NoteInput)) {
+        if let Some(notes) = self.0.get_mut(author) {
+            notes.insert(key, note);
+            if notes.len() > NOTES_SCORED {
+                notes.pop_first();
+            }
+        }
+    }
+
+    /// Take a relay's word for nothing: only notes by the authors asked for,
+    /// that would be among their latest, and that they signed.
+    fn receive(&mut self, e: &Event) {
+        let Some(notes) = self.0.get(&e.pubkey) else {
+            return;
+        };
+        let key = (e.created_at, e.id);
+        let old = notes.len() >= NOTES_SCORED && notes.keys().next().is_some_and(|k| key < *k);
+        if !old
+            && !notes.contains_key(&key)
+            && matches!(e.kind, Kind::TextNote | Kind::Comment)
+            && e.verify().is_ok()
+        {
+            self.add(&e.pubkey, note_input(e));
+        }
+    }
+}
+
+/// Lookups take no huge messages.
+fn lookup_client() -> Client {
+    let mut limits = relay_limits();
+    limits.messages.max_size = Some(MESSAGE_MAX);
+    Client::builder().relay_limits(limits).build()
 }
 
 /// A task that ends with its owner, and its connections with it.
@@ -389,9 +474,9 @@ pub(crate) struct Lookups {
     relays: Vec<RelayUrl>,
     found: mpsc::UnboundedSender<Found>,
     /// A popup may be waiting for these.
-    urgent: mpsc::UnboundedSender<ScoreJob>,
+    urgent: mpsc::Sender<ScoreJob>,
     /// Notifications already listed.
-    backlog: mpsc::UnboundedSender<ScoreJob>,
+    backlog: mpsc::Sender<ScoreJob>,
     network: Option<Task>,
     _scorers: [Task; 2],
 }
@@ -404,7 +489,7 @@ impl Lookups {
         found: mpsc::UnboundedSender<Found>,
     ) -> Self {
         let scorer = || {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(SCORE_QUEUE);
             let task = tokio::spawn(scorer(relays.clone(), rx, found.clone()));
             (tx, Task(task))
         };
@@ -437,8 +522,23 @@ impl Lookups {
         ))));
     }
 
-    pub fn score(&self, job: ScoreJob, urgent: bool) {
-        let _ = if urgent { &self.urgent } else { &self.backlog }.send(job);
+    /// Queue an author, ahead of the backlog when there's a note a popup may
+    /// be waiting for. False if the queue is full: nothing was copied, and
+    /// no score will come.
+    pub fn score(&self, author: PublicKey, note: Option<&Event>) -> bool {
+        let queue = if note.is_some() {
+            &self.urgent
+        } else {
+            &self.backlog
+        };
+        let Ok(slot) = queue.try_reserve() else {
+            return false;
+        };
+        slot.send(ScoreJob {
+            author,
+            note: note.map(note_input),
+        });
+        true
     }
 }
 
@@ -458,7 +558,7 @@ async fn refresh_network(
     found: mpsc::UnboundedSender<Found>,
 ) {
     let account = me.to_hex();
-    let client = client_builder().build();
+    let client = lookup_client();
     let mine = Filter::new().author(me).kind(Kind::ContactList).limit(1);
     // Offline (at login, say): keep trying, there's nothing to go by yet.
     let answers = loop {
@@ -554,92 +654,120 @@ async fn read_lists(
     since: Option<Timestamp>,
 ) -> bool {
     for chunk in authors.chunks(AUTHORS_PER_REQ) {
-        let asked: HashSet<PublicKey> = chunk
-            .iter()
-            .filter_map(|k| PublicKey::from_slice(k).ok())
-            .collect();
-        let mut base = Filter::new().authors(asked.iter().copied());
+        let mut lists = Lists::of(chunk);
+        let mut base = Filter::new().authors(lists.asked.iter().copied());
         if let Some(at) = since {
             base = base.since(at);
         }
-        let mut events = Vec::new();
         for filter in [
             base.clone().kinds([Kind::ContactList, Kind::MuteList]),
             base.kind(Kind::Reporting).limit(500),
         ] {
-            let asked = ask_until_eose(client, relay, filter);
-            match tokio::time::timeout(CONNECT_WAIT + LIST_TIMEOUT, asked).await {
-                Ok(Some(evs)) => events.extend(evs),
-                _ => return false,
+            let done = ask_until_eose(
+                client,
+                relay,
+                vec![filter],
+                MOST_LIST_EVENTS,
+                CONNECT_WAIT + LIST_TIMEOUT,
+                |e| lists.receive(&e),
+            );
+            if !done.await {
+                return false;
             }
         }
-        save_lists(store, account, &asked, &events);
+        lists.save(store, account);
     }
     true
 }
 
-fn save_lists(store: &NotifyStore, account: &str, asked: &HashSet<PublicKey>, events: &[Event]) {
-    // Only what was asked for, dated plausibly, and checked: these come
-    // straight off the connection.
-    let latest = Timestamp::now().as_secs() + 600;
-    let valid = events.iter().filter(|e| {
-        asked.contains(&e.pubkey) && e.created_at.as_secs() <= latest && e.verify().is_ok()
-    });
-    let mut newest: HashMap<(Key, u16), TrustList> = HashMap::new();
-    let mut reports: HashMap<Key, (u64, HashSet<Key>)> = HashMap::new();
-    for e in valid {
+/// What a relay sent about some people, reduced to keys as it arrives: at
+/// most one contact list, one mute list and one set of reports each, of
+/// [`MAX_FOLLOWS_COUNTED`] keys.
+struct Lists {
+    asked: HashSet<PublicKey>,
+    /// Anything dated later is made up.
+    latest: u64,
+    newest: HashMap<(Key, u16), TrustList>,
+    reports: HashMap<Key, (u64, HashSet<Key>)>,
+}
+
+impl Lists {
+    fn of(authors: &[Key]) -> Self {
+        Self {
+            asked: authors
+                .iter()
+                .filter_map(|k| PublicKey::from_slice(k).ok())
+                .collect(),
+            latest: Timestamp::now().as_secs() + 600,
+            newest: HashMap::new(),
+            reports: HashMap::new(),
+        }
+    }
+
+    /// Only what was asked for, dated plausibly, and checked: these come
+    /// straight off the connection.
+    fn receive(&mut self, e: &Event) {
+        let at = e.created_at.as_secs();
+        if !self.asked.contains(&e.pubkey) || at > self.latest {
+            return;
+        }
+        let author = e.pubkey.to_bytes();
+        let keys = e.tags.public_keys().map(|pk| pk.to_bytes());
         match e.kind {
             Kind::ContactList | Kind::MuteList => {
-                let mut l = to_list(e);
-                l.keys.truncate(MAX_FOLLOWS_COUNTED);
-                let slot = newest.entry((l.author, l.kind));
-                match slot {
-                    std::collections::hash_map::Entry::Occupied(mut o) => {
-                        if o.get().created_at < l.created_at {
-                            o.insert(l);
-                        }
-                    }
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        v.insert(l);
-                    }
+                let slot = (author, e.kind.as_u16());
+                let newer = self.newest.get(&slot).is_none_or(|l| l.created_at < at);
+                if newer && e.verify().is_ok() {
+                    let list = TrustList {
+                        author,
+                        kind: slot.1,
+                        created_at: at,
+                        keys: keys.take(MAX_FOLLOWS_COUNTED).collect(),
+                    };
+                    self.newest.insert(slot, list);
                 }
             }
-            Kind::Reporting => {
-                let r = reports.entry(e.pubkey.to_bytes()).or_default();
-                r.0 = r.0.max(e.created_at.as_secs());
-                r.1.extend(e.tags.public_keys().map(|pk| pk.to_bytes()));
+            Kind::Reporting if e.verify().is_ok() => {
+                let r = self.reports.entry(author).or_default();
+                r.0 = r.0.max(at);
+                let room = MAX_FOLLOWS_COUNTED.saturating_sub(r.1.len());
+                r.1.extend(keys.take(room));
             }
             _ => {}
         }
     }
-    let mut lists: Vec<TrustList> = newest.into_values().collect();
-    if !reports.is_empty() {
-        // Reports are separate events: add to the ones saved.
-        let kind = Kind::Reporting.as_u16();
-        let _ = store.each_trust_list(account, kind, |author, at, keys| {
-            if let Some(r) = reports.get_mut(&author) {
-                r.0 = r.0.max(at);
-                r.1.extend(keys);
-            }
-        });
-        lists.extend(
-            reports
-                .into_iter()
-                .map(|(author, (created_at, keys))| TrustList {
-                    author,
-                    kind,
-                    created_at,
-                    keys: keys.into_iter().take(MAX_FOLLOWS_COUNTED).collect(),
-                }),
-        );
+
+    fn save(self, store: &NotifyStore, account: &str) {
+        let mut reports = self.reports;
+        let mut lists: Vec<TrustList> = self.newest.into_values().collect();
+        if !reports.is_empty() {
+            // Reports are separate events: add to the ones saved.
+            let kind = Kind::Reporting.as_u16();
+            let _ = store.each_trust_list(account, kind, |author, at, keys| {
+                if let Some(r) = reports.get_mut(&author) {
+                    r.0 = r.0.max(at);
+                    r.1.extend(keys);
+                }
+            });
+            lists.extend(
+                reports
+                    .into_iter()
+                    .map(|(author, (created_at, keys))| TrustList {
+                        author,
+                        kind,
+                        created_at,
+                        keys: keys.into_iter().take(MAX_FOLLOWS_COUNTED).collect(),
+                    }),
+            );
+        }
+        let _ = store.put_trust_lists(account, &lists);
     }
-    let _ = store.put_trust_lists(account, &lists);
 }
 
 /// Scores authors from their latest notes, a few at a time.
 async fn scorer(
     relays: Vec<RelayUrl>,
-    mut jobs: mpsc::UnboundedReceiver<ScoreJob>,
+    mut jobs: mpsc::Receiver<ScoreJob>,
     found: mpsc::UnboundedSender<Found>,
 ) {
     // Connected only while there's work.
@@ -664,7 +792,7 @@ async fn scorer(
             batch.push(j);
         }
         if client.is_none() {
-            let c = client_builder().build();
+            let c = lookup_client();
             for r in &relays {
                 let _ = c.add_relay(r).await;
             }
@@ -693,37 +821,39 @@ async fn score_batch(
                 .limit(NOTES_SCORED)
         })
         .collect();
-    let targets: Vec<(RelayUrl, Vec<Filter>)> = relays
-        .iter()
-        .map(|r| (r.clone(), filters.clone()))
-        .collect();
-    // The SDK checks signatures and drops repeats.
-    let fetched: Vec<Event> = match client.fetch_events(targets).timeout(SCORE_FETCH).await {
-        Ok(evs) => evs.into_iter().collect(),
-        Err(_) => vec![],
-    };
-    let at = Timestamp::now().as_secs();
-    let inputs: Vec<(Key, Vec<NoteInput>)> = batch
-        .into_iter()
-        .map(|j| {
-            let mut notes: HashMap<EventId, &Event> = fetched
-                .iter()
-                .filter(|e| {
-                    e.pubkey == j.author && matches!(e.kind, Kind::TextNote | Kind::Comment)
+    let order: Vec<PublicKey> = batch.iter().map(|j| j.author).collect();
+    let mut notes = Notes(order.iter().map(|a| (*a, BTreeMap::new())).collect());
+    for j in batch {
+        if let Some(n) = j.note {
+            notes.add(&j.author, n);
+        }
+    }
+    // One set for all relays: more of them doesn't mean more kept.
+    let notes = Mutex::new(notes);
+    let asks = relays.iter().map(|url| {
+        let (filters, notes) = (filters.clone(), &notes);
+        async move {
+            // One that's down is left to reconnect by itself; the scores
+            // that others can give don't wait for it.
+            if matches!(client.relay(url).await, Ok(Some(r)) if r.status().is_connected()) {
+                ask_until_eose(client, url, filters, MOST_NOTE_EVENTS, SCORE_FETCH, |e| {
+                    if let Ok(mut n) = notes.lock() {
+                        n.receive(&e);
+                    }
                 })
-                .map(|e| (e.id, e))
-                .collect();
-            if let Some(n) = &j.note {
-                notes.insert(n.id, n);
+                .await;
             }
-            let mut notes: Vec<&Event> = notes.into_values().collect();
-            notes.sort_by_key(|e| std::cmp::Reverse((e.created_at, e.id)));
-            let notes = notes.into_iter().take(NOTES_SCORED).map(|e| NoteInput {
-                content: e.content.clone(),
-                tags: e.tags.iter().map(|t| t.as_slice().to_vec()).collect(),
-                created_at: e.created_at.as_secs() as i64,
-            });
-            (j.author.to_bytes(), notes.collect())
+        }
+    });
+    futures::future::join_all(asks).await;
+    let mut notes = notes.into_inner().unwrap_or_else(|e| e.into_inner());
+    let at = Timestamp::now().as_secs();
+    let inputs: Vec<(Key, Vec<NoteInput>)> = order
+        .iter()
+        .map(|a| {
+            // Newest first.
+            let latest = notes.0.remove(a).unwrap_or_default();
+            (a.to_bytes(), latest.into_values().rev().collect())
         })
         .collect();
     let authors: Vec<Key> = inputs.iter().map(|(k, _)| *k).collect();
@@ -960,5 +1090,150 @@ mod tests {
         t.checked.clear();
         assert!(!t.wants_score(&k, 100));
         assert!(t.wants_score(&k, 100 + SCORE_FRESH_SECS));
+    }
+
+    /// A relay that answers a REQ with `event` over and over, and no EOSE.
+    async fn endless_relay(event: Event) -> RelayUrl {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let event: serde_json::Value = serde_json::from_str(&event.as_json()).unwrap();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let Message::Text(text) = msg else { continue };
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if v[0] != "REQ" {
+                            continue;
+                        }
+                        let answer = serde_json::json!(["EVENT", v[1], event]).to_string();
+                        while ws.send(Message::text(answer.clone())).await.is_ok() {}
+                    }
+                });
+            }
+        });
+        RelayUrl::parse(&url).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_never_stops_sending_is_cut_off() {
+        let them = Keys::generate();
+        let ev = list_event(&them, Kind::ContactList, &[Keys::generate().public_key()]);
+        let url = endless_relay(ev).await;
+        let mut kept = 0;
+        let started = Instant::now();
+        let done = ask_until_eose(
+            &lookup_client(),
+            &url,
+            vec![Filter::new().author(them.public_key())],
+            25,
+            Duration::from_secs(60),
+            |_| kept += 1,
+        )
+        .await;
+        assert!(!done, "it never finished its answer");
+        assert_eq!(kept, 25);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "not the timeout"
+        );
+    }
+
+    #[test]
+    fn lists_keep_a_bounded_part_of_what_a_relay_sends() {
+        let (them, other) = (Keys::generate(), Keys::generate());
+        let key = them.public_key().to_bytes();
+        let mut lists = Lists::of(&[key]);
+        let many: Vec<PublicKey> = (0..MAX_FOLLOWS_COUNTED + 10)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                PublicKey::from_byte_array(b)
+            })
+            .collect();
+        let at = |kind, secs: u64, who: &[PublicKey]| {
+            EventBuilder::new(kind, "")
+                .tags(who.iter().map(|p| Tag::public_key(*p)))
+                .custom_created_at(Timestamp::from(secs))
+                .finalize(&them)
+                .unwrap()
+        };
+        lists.receive(&list_event(&other, Kind::ContactList, &many));
+        assert!(lists.newest.is_empty(), "nobody asked for theirs");
+        lists.receive(&at(Kind::ContactList, 2000, &many));
+        lists.receive(&at(Kind::ContactList, 1000, &many[..1]));
+        lists.receive(&at(Kind::Reporting, 1000, &many[..4000]));
+        lists.receive(&at(Kind::Reporting, 1001, &many[4000..]));
+        assert_eq!(lists.newest.len(), 1);
+        let slot = (key, Kind::ContactList.as_u16());
+        assert_eq!(lists.newest[&slot].keys.len(), MAX_FOLLOWS_COUNTED);
+        assert_eq!(lists.reports[&key].1.len(), MAX_FOLLOWS_COUNTED);
+        let mut forged = at(Kind::ContactList, 3000, &many[..1]);
+        forged.content = "changed".into();
+        lists.receive(&forged);
+        assert_eq!(lists.newest[&slot].created_at, 2000);
+    }
+
+    #[test]
+    fn notes_are_cut_and_only_the_latest_kept() {
+        let them = Keys::generate();
+        let pk = them.public_key();
+        let mut notes = Notes(HashMap::from([(pk, BTreeMap::new())]));
+        // Oldest last, so the later ones have to be turned away.
+        for i in (0..NOTES_SCORED as u64 + 5).rev() {
+            let ev = EventBuilder::new(Kind::TextNote, "é".repeat(NOTE_PART_MAX))
+                .tags((0..2000).map(|i| Tag::hashtag(format!("tag{i}"))))
+                .custom_created_at(Timestamp::from(1000 + i))
+                .finalize(&them)
+                .unwrap();
+            notes.receive(&ev);
+            notes.receive(&ev);
+        }
+        let kept = &notes.0[&pk];
+        assert_eq!(kept.len(), NOTES_SCORED);
+        assert_eq!(kept.keys().next().unwrap().0.as_secs(), 1005);
+        for n in kept.values() {
+            assert!(n.content.len() <= NOTE_PART_MAX && !n.tags.is_empty());
+            let tags: usize = n.tags.iter().flatten().map(|s| s.len() + 24).sum();
+            assert!(tags <= NOTE_PART_MAX);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_turns_jobs_away() {
+        let me = Keys::generate();
+        let (urgent, mut jobs) = mpsc::channel(SCORE_QUEUE);
+        let (backlog, _waiting) = mpsc::channel(SCORE_QUEUE);
+        let idle = || Task(tokio::spawn(async {}));
+        let l = Lookups {
+            me: me.public_key(),
+            store: NotifyStore::new(opal_core::db::Db::open_in_memory().unwrap()).unwrap(),
+            relays: vec![],
+            found: mpsc::unbounded_channel().0,
+            urgent,
+            backlog,
+            network: None,
+            _scorers: [idle(), idle()],
+        };
+        let note = EventBuilder::new(Kind::TextNote, "hi")
+            .finalize(&me)
+            .unwrap();
+        for _ in 0..SCORE_QUEUE {
+            assert!(l.score(me.public_key(), Some(&note)));
+        }
+        assert!(!l.score(me.public_key(), Some(&note)));
+        assert!(l.score(me.public_key(), None), "the backlog has its own");
+        jobs.recv().await.unwrap();
+        assert!(l.score(me.public_key(), Some(&note)), "there's room again");
+
+        // Turned away isn't looked up: they may be asked about again.
+        let k = me.public_key().to_bytes();
+        let mut t = Trust::default();
+        assert!(t.wants_score(&k, 100));
+        t.not_looked_up(&k);
+        assert!(!t.is_pending(&k) && t.wants_score(&k, 100));
     }
 }
