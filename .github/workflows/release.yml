@@ -67,6 +67,7 @@ jobs:
           mkdir -p "dist-out/$name"
           install -m755 target/release/opald target/release/opal "dist-out/$name/"
           cp LICENSE README.md "dist-out/$name/"
+          ./dist/third-party-licenses.py >"dist-out/$name/THIRD_PARTY_LICENSES.txt"
           tar -C dist-out -czf "dist-out/$name.tar.gz" --owner=0 --group=0 "$name"
           echo "file=dist-out/$name.tar.gz" >>"$GITHUB_OUTPUT"
 

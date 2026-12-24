@@ -10,7 +10,9 @@ use opal_core::config::{Config, Policy};
 use opal_core::import::{ImportOptions, parse_secret};
 use opal_kit::ipc::Peer;
 use opal_signer::kinds;
-use opal_signer::permissions::{Remember, Rule, SENSITIVE_MAX_REMEMBER, expand_perms};
+use opal_signer::permissions::{
+    Remember, Rule, SENSITIVE_MAX_REMEMBER, expand_perms, is_sensitive,
+};
 use opal_signer::protocol::Method;
 use opal_signer::store::ActivityQuery;
 use opal_signer::{LocalPairing, NostrConnectUri, Op, Outcome, PromptAnswer};
@@ -280,7 +282,14 @@ pub async fn dispatch(app: &Arc<App>, peer: &Peer, method: &str, params: Value) 
                 passphrase: Option<Zeroizing<String>>,
             }
             let p: P = parse(params)?;
-            if p.allow && matches!(p.remember, None | Some(Remember::Always)) {
+            let method = Method::from(p.method.as_str());
+            let remember = p.remember.unwrap_or(Remember::Always);
+            // Forever takes the passphrase, and for anything sensitive so
+            // does more than an hour, as when answering a request.
+            if p.allow
+                && (remember == Remember::Always
+                    || (remember.outlasts(SENSITIVE_MAX_REMEMBER) && is_sensitive(&method, p.kind)))
+            {
                 require_passphrase(app, p.passphrase.as_ref()).await?;
             }
             let now = Timestamp::now().as_secs();
@@ -2255,6 +2264,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(activity[0]["source"], json!("rule"));
+    }
+
+    /// Editing an app's rules is no way around the passphrase the request
+    /// dialog asks for.
+    #[tokio::test]
+    async fn saving_a_sensitive_rule_past_an_hour_needs_the_passphrase() {
+        let (app, _) = test_app().await;
+        pair(&app, "/x/peridotd", "basic", vec![]).await;
+        let apps = call(&app, &ui(), "apps.list", json!(null)).await.unwrap();
+        let id = apps[0]["id"].clone();
+        let set = |method: &str, kind: Option<u16>, extra: Value| {
+            let mut p = json!({"id": id, "method": method, "kind": kind, "allow": true});
+            p.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let app = app.clone();
+            async move { call(&app, &ui(), "apps.set_rule", p).await }
+        };
+        for remember in ["1d", "1w", "always"] {
+            // A sensitive kind, and every kind at once.
+            for (method, kind) in [("sign_event", Some(24242)), ("sign_event", None)] {
+                let err = set(method, kind, json!({"remember": remember}))
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "this change needs your Opal passphrase",
+                    "{method} {kind:?} {remember}"
+                );
+            }
+        }
+        let detail = call(&app, &ui(), "apps.get", json!({"id": id}))
+            .await
+            .unwrap();
+        assert_eq!(detail["rules"], json!([]), "nothing was saved");
+        set("sign_event", Some(24242), json!({"remember": "1h"}))
+            .await
+            .unwrap();
+        set("sign_event", Some(1), json!({"remember": "1w"}))
+            .await
+            .unwrap();
+        set(
+            "sign_event",
+            Some(24242),
+            json!({"remember": "1w", "passphrase": PW}),
+        )
+        .await
+        .unwrap();
+        set(
+            "sign_event",
+            Some(24242),
+            json!({"remember": "1w", "allow": false}),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

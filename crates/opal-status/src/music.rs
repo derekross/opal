@@ -1,6 +1,7 @@
 //! Deciding when to publish, refresh or clear the music status, and when a
 //! play counts as a scrobble. Pure logic; time is passed in.
 
+use nostr_sdk::prelude::Url;
 use std::time::{Duration, Instant};
 
 use crate::mpris::Track;
@@ -211,14 +212,15 @@ pub fn link_for(t: &Track, style: &str) -> Option<String> {
         "youtube-music" => Some(format!("https://music.youtube.com/search?q={query}")),
         "spotify" => Some(format!("https://open.spotify.com/search/{query}")),
         _ => spotify_track(t)
-            .or_else(|| t.url.clone().filter(|u| is_music_link(u)))
+            .or_else(|| t.url.as_deref().and_then(music_link))
             .or_else(|| Some(format!("https://music.youtube.com/search?q={query}"))),
     }
 }
 
 /// Only pass on the player's own link when it points at a music service;
 /// a web page playing media could otherwise put any URL on your status.
-fn is_music_link(u: &str) -> bool {
+/// Parsed the way a browser would, and the parsed form is what's used.
+fn music_link(u: &str) -> Option<String> {
     const HOSTS: &[&str] = &[
         "music.youtube.com",
         "open.spotify.com",
@@ -232,13 +234,19 @@ fn is_music_link(u: &str) -> bool {
         "wavlake.com",
         "fountain.fm",
     ];
-    let Some(rest) = u.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest.split(['/', '?', '#', ':']).next().unwrap_or("");
+    let url = Url::parse(u).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?;
     HOSTS
         .iter()
         .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+        .then(|| url.to_string())
 }
 
 fn spotify_track(t: &Track) -> Option<String> {
@@ -254,6 +262,30 @@ fn spotify_track(t: &Track) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_real_music_links_pass() {
+        for ok in [
+            "https://open.spotify.com/track/abc",
+            "https://artist.bandcamp.com/track/x?y=1",
+        ] {
+            assert_eq!(music_link(ok).as_deref(), Some(ok));
+        }
+        for bad in [
+            "https://open.spotify.com:443@attacker.invalid/a",
+            "https://open.spotify.com@attacker.invalid/",
+            "https://user:pw@open.spotify.com/",
+            "https://attacker.invalid\\.open.spotify.com/",
+            "https://attacker.invalid/https://open.spotify.com",
+            "https://open.spotify.com.attacker.invalid/",
+            "https://notsoundcloud.com/",
+            "https://open.spotify.com:8443/",
+            "http://open.spotify.com/",
+            "javascript:alert(1)//open.spotify.com",
+        ] {
+            assert_eq!(music_link(bad), None, "{bad}");
+        }
+    }
 
     fn track(title: &str, playing: bool, len: Option<u64>, pos: Option<u64>) -> Track {
         Track {

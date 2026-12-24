@@ -15,14 +15,11 @@ async fn output(cmd: &mut Command) -> Option<std::process::Output> {
 /// Title of a timed event in progress, from `khal`. All-day events are
 /// ignored (they'd make you "in a meeting" all day).
 pub async fn current_meeting() -> Option<String> {
-    let out = Command::new("khal")
-        .args([
-            "list", "now", "1m", "--json", "title", "--json", "start", "--json", "end", "--json",
-            "all-day",
-        ])
-        .output()
-        .await
-        .ok()?;
+    let out = output(Command::new("khal").args([
+        "list", "now", "1m", "--json", "title", "--json", "start", "--json", "end", "--json",
+        "all-day",
+    ]))
+    .await?;
     if !out.status.success() {
         return None;
     }
@@ -59,11 +56,7 @@ pub(crate) fn parse_khal(stdout: &str) -> Option<String> {
 /// Hyprland keeps an active session lock in `solitaryBlockedBy` (see
 /// `omarchy-hyprland-session-locked`).
 pub async fn screen_locked() -> bool {
-    let Ok(out) = Command::new("hyprctl")
-        .args(["-j", "monitors"])
-        .output()
-        .await
-    else {
+    let Some(out) = output(Command::new("hyprctl").args(["-j", "monitors"])).await else {
         return false;
     };
     let Ok(monitors) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
@@ -89,6 +82,13 @@ pub async fn do_not_disturb() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_hung_helper_is_given_up_on() {
+        let start = std::time::Instant::now();
+        assert!(output(Command::new("sleep").arg("30")).await.is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 
     #[test]
     fn khal_output() {
