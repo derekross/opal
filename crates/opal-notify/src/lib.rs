@@ -5,6 +5,7 @@ pub mod classify;
 pub mod engine;
 pub mod links;
 pub mod store;
+pub mod trust;
 
 pub use classify::{NotifType, Notification, classify};
 pub use engine::{
@@ -12,3 +13,4 @@ pub use engine::{
     NotifyEvent, NotifyHandle, NotifyParams,
 };
 pub use store::{NotifyStore, StoredNotification};
+pub use trust::{FilterSettings, FilterStatus};

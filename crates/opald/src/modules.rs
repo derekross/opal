@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use nostr_sdk::prelude::PublicKey;
 use opal_core::config::{IdentityMode, NotificationsConfig};
-use opal_notify::{NotifyEngine, NotifyEvent, NotifyParams};
+use opal_notify::{FilterSettings, NotifyEngine, NotifyEvent, NotifyParams};
 use opal_status::{StatusEngine, StatusEvent, StatusParams, StatusSigner};
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
@@ -76,10 +76,15 @@ async fn reconcile_notify(app: &Arc<App>) {
     } else {
         None
     };
-    // The block list is handed to the running engine instead: restarting
-    // would drop mutes it is in the middle of saving.
+    // The block list and the spam filter's settings are handed to the
+    // running engine instead: restarting would drop mutes it is in the
+    // middle of saving, and what it knows of your network.
     let keyed = NotificationsConfig {
         blocked: vec![],
+        spam_filter: false,
+        network_only: false,
+        nspam_threshold: 0.0,
+        safelist: vec![],
         ..ncfg.clone()
     };
     let wanted = identity.map(|(pk, local)| {
@@ -97,6 +102,7 @@ async fn reconcile_notify(app: &Arc<App>) {
     if current_key.as_deref() == wanted.as_ref().map(|w| w.2.as_str()) {
         if let Some((engine, _)) = slot.as_ref() {
             engine.handle().set_blocked(ncfg.blocked.clone());
+            engine.handle().set_filter(FilterSettings::from(&ncfg));
         }
         return;
     }

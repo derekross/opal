@@ -35,6 +35,7 @@ daemon, one gem icon, and modules you switch on as you need them:
 - **Default app** opens notifications as `nostr:` / `web+nostr:` links in the app installed for them: native Nostr apps register `nostr:`, installed web apps like Ditto, Coracle and noStrudel register `web+nostr:`. Settings lists those apps; picking one makes it the desktop's default for Nostr links, so other programs use it too. Opal uses your pick, then the default for `nostr:`, then for `web+nostr:`, and opens njump when no app handles Nostr links.
 - Zaps are checked (the zap request must be signed and addressed to you, and the amount must match the invoice) before they're shown.
 - DMs are decrypted with your key while Opal is unlocked; ones that arrive while locked wait until you unlock. Message text stays out of popups and storage unless you turn previews on.
+- **Spam filter** (Settings, on by default). Notifications from people you don't follow are set aside when several people you follow muted or reported the author, when the author repeats the same text or stuffs hashtags, or when [nspam](https://github.com/derekross/nevermore/tree/main/crates/nm-trust/nspam), a spam model that runs on your computer, scores their recent notes as spam. Filtered ones don't pop up or count as unread; they stay in the Inbox under **Filtered**, each with its reason and a "Not spam" button that exempts the author for good. **Only from my network** also filters everyone except the people you follow and the people they follow, zaps and DMs included. To do this Opal reads your follow list, your follows' follow lists, public mutes and reports (twice a day), and a stranger's last 10 notes, from your own and the bootstrap relays, which can see those requests; a stranger's popup waits up to 8 seconds for the answer. With the filter off, nothing is judged or looked up. The rules are [Nevermore](https://github.com/derekross/nevermore)'s; the nspam model is by Barry Deen (MIT).
 
 ### Status (NIP-38)
 - Now playing from Spotify, browsers, mpv or any MPRIS player, with a link to the song, cleared when you pause. Choose which players to ignore.
@@ -173,7 +174,7 @@ opal bunker --qr                     # single-use bunker:// login for an app
 opal connect 'nostrconnect://…'      # hand a link to the panel for approval
 opal prompts / opal approve <id> --remember 1h / opal deny <id>
 opal apps / opal rename <id> <name> / opal revoke <id> / opal log
-opal inbox [--read]                  # notifications
+opal inbox [--read | --filtered]     # notifications, or what the spam filter set aside
 opal watch derekross@grownostr.org   # read-only profile
 opal set-status "At Nostrville" --for 4h / opal clear-status
 opal plays                           # now playing and recent listens

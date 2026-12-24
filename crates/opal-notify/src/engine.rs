@@ -20,16 +20,22 @@ use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::classify::{NotifType, Notification, classify};
-use crate::store::NotifyStore;
+use crate::store::{CHECKING, NotifyStore};
+use crate::trust::{
+    FilterSettings, FilterStatus, Found as Looked, Graph, Judged, Lookups, Reason, ScoreJob, Trust,
+};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
-const CONNECT_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const CONNECT_WAIT: Duration = Duration::from_secs(5);
 /// How far back to catch up on start (at most).
 const MAX_CATCH_UP_SECS: u64 = 7 * 86_400;
 /// Gift wraps are backdated up to two days (NIP-59).
 const WRAP_BACKDATE_SECS: u64 = 2 * 86_400;
 const REFRESH_EVERY: Duration = Duration::from_secs(30 * 60);
 const PROFILE_TTL_SECS: u64 = 86_400;
+/// How long a stranger's notification waits for a spam score before it is
+/// shown without one.
+const HOLD: Duration = Duration::from_secs(8);
 const FEED_SUB: &str = "opal-notify";
 /// Returned by [`NotifyEngine::set_muted`] when the key is needed and Opal is
 /// locked. The API matches on "passphrase" to ask for it.
@@ -61,7 +67,8 @@ pub enum NotifyEvent {
         notification: Notification,
         fresh: bool,
     },
-    /// Profiles or referenced notes arrived; lists should be re-read.
+    /// Profiles or referenced notes arrived, or the spam filter moved
+    /// something; lists should be re-read.
     Updated,
     Status {
         status: NotifyStatus,
@@ -76,6 +83,7 @@ pub struct NotifyStatus {
     pub muted: usize,
     pub synced: bool,
     pub dms: bool,
+    pub filter: FilterStatus,
     pub error: Option<String>,
 }
 
@@ -98,6 +106,8 @@ enum Command {
     },
     /// Opal's own block list changed.
     SetBlocked(Vec<String>),
+    /// The spam filter's settings changed.
+    SetFilter(FilterSettings),
 }
 
 pub struct NotifyEngine {
@@ -130,7 +140,14 @@ impl NotifyEngine {
         let account = params.account;
         let has_key = params.vault.is_some();
         let (commands, commands_rx) = mpsc::unbounded_channel();
+        let (looked, looked_rx) = mpsc::unbounded_channel();
         let run = Runner {
+            filter: FilterSettings::from(&params.config),
+            trust: Trust::default(),
+            lookups: None,
+            lookup_relays: vec![],
+            looked,
+            held: vec![],
             me: params.account,
             me_hex: params.account.to_hex(),
             cfg: params.config,
@@ -145,7 +162,7 @@ impl NotifyEngine {
             private_mutes: None,
             auth_pending: HashSet::new(),
         };
-        let task = tokio::spawn(run.run(commands_rx));
+        let task = tokio::spawn(run.run(commands_rx, looked_rx));
         Self {
             task,
             commands,
@@ -201,6 +218,11 @@ impl NotifyHandle {
         let _ = self.commands.send(Command::SetBlocked(blocked));
     }
 
+    /// The spam filter's settings, without restarting the engine.
+    pub fn set_filter(&self, filter: FilterSettings) {
+        let _ = self.commands.send(Command::SetFilter(filter));
+    }
+
     /// Add `target` to your mute list as a private (encrypted) entry, or
     /// remove it from both parts. Fetches the newest list first and keeps
     /// everything else in it. Needs the key.
@@ -244,6 +266,22 @@ struct Runner {
     private_mutes: Option<(EventId, Vec<String>)>,
     /// Relays that asked for AUTH while Opal was locked (no key to answer).
     auth_pending: HashSet<RelayUrl>,
+    filter: FilterSettings,
+    trust: Trust,
+    /// Running only while the filter is on.
+    lookups: Option<Lookups>,
+    lookup_relays: Vec<RelayUrl>,
+    looked: mpsc::UnboundedSender<Looked>,
+    held: Vec<Held>,
+}
+
+/// A stranger's notification waiting for their spam score.
+struct Held {
+    notification: Notification,
+    author: [u8; 32],
+    signal: Option<Reason>,
+    fresh: bool,
+    until: tokio::time::Instant,
 }
 
 /// The user's relay lists and mutes.
@@ -256,7 +294,11 @@ struct Lists {
 }
 
 impl Runner {
-    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+    async fn run(
+        mut self,
+        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut looked: mpsc::UnboundedReceiver<Looked>,
+    ) {
         // First time for this account: the history we are about to catch up
         // on is not "new", so don't count it as unread.
         if self.store.last_seen(&self.me_hex).unwrap_or(0) == 0
@@ -291,6 +333,18 @@ impl Runner {
         }
         self.client.connect().and_wait(CONNECT_WAIT).await;
 
+        // Bootstrap relays first: most likely to have everyone's lists.
+        let mut seen = HashSet::new();
+        self.lookup_relays = bootstrap
+            .iter()
+            .chain(&read)
+            .chain(&lists.write)
+            .filter(|r| seen.insert((*r).clone()))
+            .cloned()
+            .collect();
+        // Before subscribing, so what arrives first is judged too.
+        self.start_filter().await;
+
         let dms = self.cfg.types.dms && self.vault.is_some();
         {
             let mut st = self.status.write().await;
@@ -324,7 +378,18 @@ impl Runner {
         refresh.tick().await;
 
         loop {
+            let release = self.held.iter().map(|h| h.until).min();
             tokio::select! {
+                Some(l) = looked.recv() => self.looked_up(l).await,
+                _ = async {
+                    match release {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let now = tokio::time::Instant::now();
+                    self.release(|h| h.until <= now);
+                }
                 n = notifications.next() => {
                     let Some(n) = n else { break };
                     match n {
@@ -373,6 +438,19 @@ impl Runner {
                         self.apply_mutes(None).await;
                         self.emit_status(true).await;
                     }
+                    Command::SetFilter(filter) => {
+                        if self.filter == filter {
+                            continue;
+                        }
+                        let was = std::mem::replace(&mut self.filter, filter).enabled;
+                        if self.filter.enabled != was {
+                            self.start_filter().await;
+                        } else {
+                            self.rejudge();
+                        }
+                        self.release(|_| false);
+                        self.emit_status(true).await;
+                    }
                     Command::Mutes { reply } => {
                         let entries = self.mute_entries();
                         // Muted people never notify, so their profiles are
@@ -387,6 +465,9 @@ impl Runner {
                     // A failed fetch keeps the mutes we have.
                     if let Some(lists) = self.fetch_lists(&bootstrap).await {
                         self.apply_mutes(lists.mute_event.as_ref()).await;
+                    }
+                    if let Some(l) = &mut self.lookups {
+                        l.refresh_network();
                     }
                     let _ = self.store.prune_orphans(&self.me_hex);
                     self.emit_status(true).await;
@@ -544,6 +625,9 @@ impl Runner {
             let _ = self.events.send(NotifyEvent::Updated);
         }
         self.muted = muted;
+        let muted = &self.muted;
+        self.held
+            .retain(|h| !muted.contains(&h.notification.author));
         self.status.write().await.muted = self.muted.len();
     }
 
@@ -881,7 +965,48 @@ impl Runner {
             return;
         }
         n.relay = Some(relay.to_string());
-        if !self.store.insert(&self.me_hex, &n, now).unwrap_or(false) {
+        let text = is_text(n.ntype);
+        // Zaps are judged by who zapped, not by the wallet that says so.
+        let author = if text {
+            event.pubkey
+        } else {
+            match PublicKey::from_hex(&n.author) {
+                Ok(pk) => pk,
+                Err(_) => return,
+            }
+        };
+        let key = author.to_bytes();
+        let signal = (text && self.filter.enabled)
+            .then(|| self.trust.signal(&event))
+            .flatten();
+        let mut judged = self
+            .trust
+            .judge(&key, text, signal.map(Reason::as_str), &self.filter);
+        if judged == Judged::Unscored || (text && self.scored_stranger(&key)) {
+            if self.trust.wants_score(&key, now)
+                && let Some(l) = &self.lookups
+            {
+                let job = ScoreJob {
+                    author,
+                    note: Some(event.clone()),
+                };
+                l.score(job, true);
+            }
+            // Looked up a moment ago without an answer: don't wait again.
+            if judged == Judged::Unscored && !self.trust.is_pending(&key) {
+                judged = Judged::Show;
+            }
+        }
+        let filtered = match judged {
+            Judged::Show => None,
+            Judged::Filter(r) => Some(r.as_str()),
+            Judged::Unscored => Some(CHECKING),
+        };
+        if !self
+            .store
+            .insert_judged(&self.me_hex, &n, now, signal.map(Reason::as_str), filtered)
+            .unwrap_or(false)
+        {
             return;
         }
         if n.created_at <= now.saturating_add(60) {
@@ -892,10 +1017,176 @@ impl Runner {
             let _ = want.send(Want::Event(r.clone()));
         }
         let fresh = n.created_at.saturating_add(120) >= self.started;
-        let _ = self.events.send(NotifyEvent::New {
-            notification: n,
-            fresh,
-        });
+        match judged {
+            Judged::Show => {
+                let _ = self.events.send(NotifyEvent::New {
+                    notification: n,
+                    fresh,
+                });
+            }
+            Judged::Filter(_) => {
+                let _ = self.events.send(NotifyEvent::Updated);
+            }
+            Judged::Unscored => self.held.push(Held {
+                notification: n,
+                author: key,
+                signal,
+                fresh,
+                until: tokio::time::Instant::now() + HOLD,
+            }),
+        }
+        // Someone just caught flooding: their earlier copies go too.
+        if signal == Some(Reason::Flooding)
+            && self
+                .store
+                .set_signal(&self.me_hex, &author.to_hex(), Reason::Flooding.as_str())
+                .unwrap_or(false)
+        {
+            for h in self.held.iter_mut().filter(|h| h.author == key) {
+                h.signal = signal;
+            }
+            self.release(|_| false);
+            self.rejudge();
+        }
+    }
+
+    /// Someone the filter has a score for, which may be due another look.
+    fn scored_stranger(&self, author: &[u8; 32]) -> bool {
+        self.trust.is_scored_stranger(author, &self.filter)
+    }
+
+    /// Start or stop the spam filter to match the settings.
+    async fn start_filter(&mut self) {
+        if self.filter.enabled {
+            let now = Timestamp::now().as_secs();
+            self.trust = Trust::load(&self.store, &self.me, now);
+            self.lookups = Some(Lookups::start(
+                self.me,
+                self.store.clone(),
+                self.lookup_relays.clone(),
+                self.looked.clone(),
+            ));
+        } else {
+            self.lookups = None;
+            self.trust = Trust::default();
+        }
+        self.rejudge();
+        self.update_filter_status().await;
+    }
+
+    async fn update_filter_status(&self) {
+        self.status.write().await.filter = self.trust.status(self.filter.enabled);
+    }
+
+    async fn looked_up(&mut self, l: Looked) {
+        // Sent just before the filter was turned off.
+        if !self.filter.enabled {
+            return;
+        }
+        match l {
+            Looked::Graph(graph) => self.set_graph(graph).await,
+            Looked::Scores(scores) => {
+                for (author, score) in scores {
+                    if let Some(s) = &score {
+                        let _ = self.store.put_score(&author, s);
+                    }
+                    self.trust.scored(author, score);
+                }
+                self.release(|_| false);
+                self.rejudge();
+            }
+        }
+    }
+
+    async fn set_graph(&mut self, graph: Graph) {
+        self.trust.graph = graph;
+        self.release(|_| false);
+        self.rejudge();
+        self.update_filter_status().await;
+        self.emit_status(true).await;
+    }
+
+    /// Let go of held notifications that now have a verdict, or that have
+    /// waited long enough (`expired`): those are shown.
+    fn release(&mut self, expired: impl Fn(&Held) -> bool) {
+        let mut done: Vec<(String, Option<&'static str>)> = vec![];
+        let mut show = vec![];
+        for h in std::mem::take(&mut self.held) {
+            let judged = self.trust.judge(
+                &h.author,
+                is_text(h.notification.ntype),
+                h.signal.map(Reason::as_str),
+                &self.filter,
+            );
+            if judged == Judged::Unscored && self.trust.is_pending(&h.author) && !expired(&h) {
+                self.held.push(h);
+                continue;
+            }
+            let id = h.notification.id.clone();
+            if let Judged::Filter(r) = judged {
+                done.push((id, Some(r.as_str())));
+            } else {
+                done.push((id, None));
+                show.push(h);
+            }
+        }
+        if done.is_empty() {
+            return;
+        }
+        let _ = self.store.set_filtered(&self.me_hex, &done);
+        if show.len() < done.len() {
+            let _ = self.events.send(NotifyEvent::Updated);
+        }
+        for h in show {
+            let _ = self.events.send(NotifyEvent::New {
+                notification: h.notification,
+                fresh: h.fresh,
+            });
+        }
+    }
+
+    /// Judge everything listed again: your network, a score or the settings
+    /// changed. Never pops anything up.
+    fn rejudge(&mut self) {
+        let held: HashSet<&str> = self
+            .held
+            .iter()
+            .map(|h| h.notification.id.as_str())
+            .collect();
+        let rows = self.store.judgeable(&self.me_hex).unwrap_or_default();
+        let now = Timestamp::now().as_secs();
+        let mut changed: Vec<(String, Option<&'static str>)> = vec![];
+        for r in rows.into_iter().filter(|r| !held.contains(r.id.as_str())) {
+            let Ok(pk) = PublicKey::from_hex(&r.author) else {
+                continue;
+            };
+            let key = pk.to_bytes();
+            let judged =
+                self.trust
+                    .judge(&key, is_text(r.ntype), r.signal.as_deref(), &self.filter);
+            if judged == Judged::Unscored
+                && let Some(l) = &self.lookups
+                && self.trust.wants_score(&key, now)
+            {
+                l.score(
+                    ScoreJob {
+                        author: pk,
+                        note: None,
+                    },
+                    false,
+                );
+            }
+            let filtered = match judged {
+                Judged::Filter(reason) => Some(reason.as_str()),
+                _ => None,
+            };
+            if r.filtered.as_deref() != filtered {
+                changed.push((r.id, filtered));
+            }
+        }
+        if !changed.is_empty() && self.store.set_filtered(&self.me_hex, &changed).is_ok() {
+            let _ = self.events.send(NotifyEvent::Updated);
+        }
     }
 
     async fn handle_wrap(
@@ -949,14 +1240,25 @@ impl Runner {
             media: None,
             relay: None,
         };
+        let judged = self
+            .trust
+            .judge(&gift.sender.to_bytes(), false, None, &self.filter);
+        let filtered = match judged {
+            Judged::Filter(r) => Some(r.as_str()),
+            _ => None,
+        };
         if !self
             .store
-            .insert(&self.me_hex, &n, received)
+            .insert_judged(&self.me_hex, &n, received, None, filtered)
             .unwrap_or(false)
         {
             return;
         }
         let _ = want.send(Want::Profile(sender));
+        if filtered.is_some() {
+            let _ = self.events.send(NotifyEvent::Updated);
+            return;
+        }
         let fresh = received.saturating_add(120) >= self.started
             && n.created_at.saturating_add(600) >= self.started;
         let _ = self.events.send(NotifyEvent::New {
@@ -987,7 +1289,7 @@ impl Runner {
 ///
 /// With `keys`, it answers NIP-42 AUTH: outbox relays such as Haven only
 /// take your lists from you, and some relays only serve them to you.
-fn client_builder() -> ClientBuilder {
+pub(crate) fn client_builder() -> ClientBuilder {
     let mut limits = RelayLimits::default();
     limits.events = limits
         .events
@@ -1130,7 +1432,7 @@ async fn fetch_for_edit(
 /// Ask each relay on its own. A relay is returned only if it sent EOSE in
 /// time, with only your own events. The SDK's fetch can't tell: it ends the
 /// same way on EOSE, a disconnect or an unrecognised CLOSED.
-async fn fetch_each(
+pub(crate) async fn fetch_each(
     client: &Client,
     me: PublicKey,
     relays: &[RelayUrl],
@@ -1159,7 +1461,11 @@ async fn fetch_each(
 /// Relies on the default `verify_subscriptions: false`: with it on, the SDK
 /// would drop every EVENT for this REQ id it didn't register itself, which
 /// would also look like "EOSE, nothing there".
-async fn ask_until_eose(client: &Client, url: &RelayUrl, filter: Filter) -> Option<Vec<Event>> {
+pub(crate) async fn ask_until_eose(
+    client: &Client,
+    url: &RelayUrl,
+    filter: Filter,
+) -> Option<Vec<Event>> {
     client.add_relay(url).await.ok()?;
     let relay = client.relay(url).await.ok()??;
     relay.try_connect().timeout(CONNECT_WAIT).await.ok()?;
@@ -1269,6 +1575,12 @@ fn parse_relays(list: &[String]) -> Vec<RelayUrl> {
     list.iter()
         .filter_map(|r| RelayUrl::parse(r).ok())
         .collect()
+}
+
+/// Notifications that are something the author wrote for you to read in
+/// public: what nspam and the text rules are about.
+fn is_text(t: NotifType) -> bool {
+    matches!(t, NotifType::Reply | NotifType::Mention)
 }
 
 enum Want {

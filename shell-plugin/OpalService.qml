@@ -240,8 +240,13 @@ Item {
     call("activity.list", { limit: 200 }, function(e, r) { if (!e) root.activity = r || [] })
     call("activity.stats", null, function(e, r) { if (!e) root.stats = r || {} })
   }
+  // What the spam filter set aside.
+  property var filteredNotifications: []
+  property var safelist: []
   function refreshNotifications() {
     call("notifications.list", { limit: 150 }, function(e, r) { if (!e) root.notifications = r || [] })
+    call("notifications.list", { limit: 150, filtered: true }, function(e, r) { if (!e) root.filteredNotifications = r || [] })
+    call("notifications.safelist", null, function(e, r) { if (!e) root.safelist = r || [] })
     call("notifications.status", null, function(e, r) { if (!e) root.notifyStatus = r || {} })
     refreshMutes()
   }
@@ -306,6 +311,14 @@ Item {
     }, root.locked ? "Unlock Opal to unmute " + name : "Unmute " + name + ": confirm with your Opal passphrase",
     // An error may still have changed something (a restart mid-save).
     function() { root.refreshMutes() })
+  }
+  // "Not spam": the filter leaves them alone from now on, or judges them again.
+  function setNotSpam(pubkey, name, notSpam) {
+    runGuarded("notifications.not_spam", { pubkey: pubkey, undo: !notSpam }, function() {
+      root.message(notSpam ? name + " won't be filtered" : name + " can be filtered again", false)
+      root.refreshConfig()
+      root.refreshNotifications()
+    })
   }
   Timer {
     id: muteTimer

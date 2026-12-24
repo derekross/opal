@@ -1,6 +1,8 @@
 //! Notification tables: the feed, read markers, the notes they refer to, a
 //! small profile cache, and gift wraps waiting for an unlock.
 
+use std::collections::HashSet;
+
 use opal_core::Result;
 use opal_core::accounts::Profile;
 use opal_core::db::Db;
@@ -9,8 +11,10 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
 use crate::classify::{NotifType, Notification};
+use crate::trust::{Key, Scored};
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
     CREATE TABLE notifications (
         id          TEXT NOT NULL,
         account     TEXT NOT NULL,
@@ -53,10 +57,41 @@ const MIGRATIONS: &[&str] = &[r#"
         received_at INTEGER NOT NULL,
         PRIMARY KEY (account, id)
     );
-"#];
+"#,
+    // The spam filter. `signal` is what the event itself gave away when it
+    // arrived; `filtered` is the verdict (a reason, `checking`, or NULL).
+    // `trust_lists` holds your contact list and your follows' lists as
+    // concatenated 32-byte keys.
+    r#"
+    ALTER TABLE notifications ADD COLUMN signal TEXT;
+    ALTER TABLE notifications ADD COLUMN filtered TEXT;
+    CREATE TABLE trust_lists (
+        account    TEXT NOT NULL,
+        author     BLOB NOT NULL,
+        kind       INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        keys       BLOB NOT NULL,
+        PRIMARY KEY (account, author, kind)
+    );
+    CREATE TABLE trust_state (
+        account      TEXT PRIMARY KEY,
+        refreshed_at INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE nspam_scores (
+        author    BLOB PRIMARY KEY,
+        score     REAL NOT NULL,
+        notes     INTEGER NOT NULL,
+        scored_at INTEGER NOT NULL
+    );
+"#,
+];
 
 /// Keep this many notifications per account.
 const KEEP: i64 = 500;
+/// And this many filtered ones, counted apart so spam can't push out the rest.
+const KEEP_FILTERED: i64 = 200;
+/// `filtered` while a stranger's score is being looked up: listed nowhere yet.
+pub(crate) const CHECKING: &str = "checking";
 /// Gift wraps waiting for an unlock: at most this many, this big.
 const MAX_PENDING_WRAPS: i64 = 1000;
 const MAX_WRAP_BYTES: usize = 64 * 1024;
@@ -72,6 +107,37 @@ pub struct StoredNotification {
     pub context: Option<String>,
     pub ref_author: Option<String>,
     pub ref_kind: Option<u16>,
+    /// Why the spam filter set it aside (see [`crate::trust::Reason`]).
+    pub filtered: Option<String>,
+}
+
+/// A stored notification as the spam filter sees it.
+pub(crate) struct Judgeable {
+    pub id: String,
+    pub ntype: NotifType,
+    pub author: String,
+    pub signal: Option<String>,
+    pub filtered: Option<String>,
+}
+
+/// One author's contact list, mute list or reports.
+pub(crate) struct TrustList {
+    pub author: Key,
+    pub kind: u16,
+    pub created_at: u64,
+    pub keys: Vec<Key>,
+}
+
+/// Which notifications a query is about.
+#[derive(Clone, Copy)]
+enum Which {
+    Shown = 0,
+    Filtered = 1,
+    Any = 2,
+}
+
+fn blob_key(b: &[u8]) -> Option<Key> {
+    b.try_into().ok()
 }
 
 #[derive(Clone)]
@@ -87,11 +153,23 @@ impl NotifyStore {
 
     /// Returns `true` if it wasn't stored before.
     pub fn insert(&self, account: &str, n: &Notification, now: u64) -> Result<bool> {
+        self.insert_judged(account, n, now, None, None)
+    }
+
+    /// [`Self::insert`] with what the spam filter made of it.
+    pub(crate) fn insert_judged(
+        &self,
+        account: &str,
+        n: &Notification,
+        now: u64,
+        signal: Option<&str>,
+        filtered: Option<&str>,
+    ) -> Result<bool> {
         let inserted = self.db.with(|c| {
             c.execute(
                 "INSERT OR IGNORE INTO notifications
-                   (id, account, type, kind, author, created_at, detail, ref_id, sats, media, relay, received_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                   (id, account, type, kind, author, created_at, detail, ref_id, sats, media, relay, received_at, signal, filtered)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     n.id,
                     account,
@@ -104,47 +182,88 @@ impl NotifyStore {
                     n.sats.map(|s| s as i64),
                     n.media,
                     n.relay,
-                    now as i64
+                    now as i64,
+                    signal,
+                    filtered
                 ],
             )
         })? == 1;
         if inserted {
             self.db.with(|c| {
                 c.execute(
-                    "DELETE FROM notifications WHERE account = ?1 AND id NOT IN (
-                       SELECT id FROM notifications WHERE account = ?1
+                    "DELETE FROM notifications WHERE account = ?1 AND filtered IS NULL AND id NOT IN (
+                       SELECT id FROM notifications WHERE account = ?1 AND filtered IS NULL
                        ORDER BY created_at DESC LIMIT ?2)",
                     params![account, KEEP],
+                )?;
+                c.execute(
+                    "DELETE FROM notifications WHERE account = ?1 AND filtered != ?3 AND id NOT IN (
+                       SELECT id FROM notifications WHERE account = ?1 AND filtered != ?3
+                       ORDER BY created_at DESC LIMIT ?2)",
+                    params![account, KEEP_FILTERED, CHECKING],
                 )
             })?;
         }
         Ok(inserted)
     }
 
+    /// Newest first, without the ones the spam filter set aside.
     pub fn list(
         &self,
         account: &str,
         limit: u32,
         before: Option<u64>,
     ) -> Result<Vec<StoredNotification>> {
-        let last_read = self.last_read(account)?;
         let limit = if limit == 0 { 100 } else { limit.min(500) };
+        self.query(account, limit, before, Which::Shown)
+    }
+
+    /// The ones the spam filter set aside, newest first.
+    pub fn list_filtered(
+        &self,
+        account: &str,
+        limit: u32,
+        before: Option<u64>,
+    ) -> Result<Vec<StoredNotification>> {
+        let limit = if limit == 0 { 100 } else { limit.min(500) };
+        self.query(account, limit, before, Which::Filtered)
+    }
+
+    fn query(
+        &self,
+        account: &str,
+        limit: u32,
+        before: Option<u64>,
+        which: Which,
+    ) -> Result<Vec<StoredNotification>> {
+        let last_read = self.last_read(account)?;
         self.db.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT n.id, n.type, n.kind, n.author, n.created_at, n.detail, n.ref_id, n.sats,
                         n.media, n.relay, n.received_at,
                         COALESCE(p.display_name, p.name), p.picture,
-                        r.content, r.author, r.kind
+                        r.content, r.author, r.kind, n.filtered
                  FROM notifications n
                  LEFT JOIN profile_cache p ON p.pubkey = n.author
                  LEFT JOIN ref_events r ON r.id = n.ref_id
                  WHERE n.account = ?1 AND (?2 IS NULL OR n.created_at < ?2)
+                   AND CASE ?4 WHEN 0 THEN n.filtered IS NULL
+                               WHEN 1 THEN n.filtered != ?5
+                               ELSE 1 END
                  ORDER BY n.created_at DESC LIMIT ?3",
             )?;
-            let rows = stmt.query_map(params![account, before.map(|b| b as i64), limit], |r| {
+            let args = params![
+                account,
+                before.map(|b| b as i64),
+                limit,
+                which as i64,
+                CHECKING
+            ];
+            let rows = stmt.query_map(args, |r| {
                 let ntype: String = r.get(1)?;
                 let created_at = r.get::<_, i64>(4)? as u64;
                 let received_at = r.get::<_, i64>(10)? as u64;
+                let filtered: Option<String> = r.get(16)?;
                 Ok(StoredNotification {
                     n: Notification {
                         id: r.get(0)?,
@@ -159,11 +278,13 @@ impl NotifyStore {
                         relay: r.get(9)?,
                     },
                     // DMs use a randomized timestamp; unread goes by arrival.
-                    unread: if ntype == "dm" {
-                        received_at > last_read
-                    } else {
-                        created_at > last_read
-                    },
+                    unread: filtered.is_none()
+                        && if ntype == "dm" {
+                            received_at > last_read
+                        } else {
+                            created_at > last_read
+                        },
+                    filtered,
                     // A profile name and a note's text are someone else's
                     // bytes: the panel shows them as plain text, which stops
                     // markup but not a bidi override, so the invisible
@@ -182,7 +303,7 @@ impl NotifyStore {
     pub fn get(&self, account: &str, id: &str) -> Result<Option<StoredNotification>> {
         // Small table; reuse the list query's joins.
         Ok(self
-            .list(account, 500, None)?
+            .query(account, u32::MAX, None, Which::Any)?
             .into_iter()
             .find(|n| n.n.id == id))
     }
@@ -191,11 +312,200 @@ impl NotifyStore {
         let last_read = self.last_read(account)? as i64;
         self.db.with(|c| {
             c.query_row(
-                "SELECT COUNT(*) FROM notifications WHERE account = ?1 AND
+                "SELECT COUNT(*) FROM notifications WHERE account = ?1 AND filtered IS NULL AND
                    ((type = 'dm' AND received_at > ?2) OR (type != 'dm' AND created_at > ?2))",
                 params![account, last_read],
                 |r| r.get::<_, i64>(0).map(|n| n as u64),
             )
+        })
+    }
+
+    /// How many the spam filter has set aside.
+    pub fn filtered_count(&self, account: &str) -> Result<u64> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM notifications WHERE account = ?1 AND filtered != ?2",
+                params![account, CHECKING],
+                |r| r.get::<_, i64>(0).map(|n| n as u64),
+            )
+        })
+    }
+
+    pub(crate) fn judgeable(&self, account: &str) -> Result<Vec<Judgeable>> {
+        self.db.with(|c| {
+            c.prepare(
+                "SELECT id, type, author, signal, filtered FROM notifications
+                 WHERE account = ?1 ORDER BY created_at DESC",
+            )?
+            .query_map([account], |r| {
+                Ok(Judgeable {
+                    id: r.get(0)?,
+                    ntype: NotifType::parse(&r.get::<_, String>(1)?).unwrap_or(NotifType::Mention),
+                    author: r.get(2)?,
+                    signal: r.get(3)?,
+                    filtered: r.get(4)?,
+                })
+            })?
+            .collect()
+        })
+    }
+
+    pub(crate) fn set_filtered(
+        &self,
+        account: &str,
+        verdicts: &[(String, Option<&str>)],
+    ) -> Result<()> {
+        self.db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for (id, filtered) in verdicts {
+                tx.execute(
+                    "UPDATE notifications SET filtered = ?3 WHERE account = ?1 AND id = ?2",
+                    params![account, id, filtered],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// Mark every reply and mention of this author; true if any wasn't yet.
+    pub(crate) fn set_signal(&self, account: &str, author: &str, signal: &str) -> Result<bool> {
+        self.db.with(|c| {
+            c.execute(
+                "UPDATE notifications SET signal = ?3 WHERE account = ?1 AND author = ?2
+                   AND type IN ('reply', 'mention') AND signal IS NOT ?3",
+                params![account, author, signal],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
+    /// Save lists, each replacing an older one by the same author.
+    pub(crate) fn put_trust_lists(&self, account: &str, lists: &[TrustList]) -> Result<()> {
+        self.db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for l in lists {
+                tx.execute(
+                    "INSERT INTO trust_lists (account, author, kind, created_at, keys)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(account, author, kind) DO UPDATE
+                       SET created_at = excluded.created_at, keys = excluded.keys
+                       WHERE excluded.created_at >= created_at",
+                    params![
+                        account,
+                        &l.author[..],
+                        l.kind,
+                        l.created_at as i64,
+                        l.keys.as_flattened()
+                    ],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// Hand each saved list of this kind to `f`, one at a time: together
+    /// they are tens of megabytes.
+    pub(crate) fn each_trust_list(
+        &self,
+        account: &str,
+        kind: u16,
+        mut f: impl FnMut(Key, u64, &[Key]),
+    ) -> Result<()> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT author, created_at, keys FROM trust_lists WHERE account = ?1 AND kind = ?2",
+            )?;
+            let mut rows = stmt.query(params![account, kind])?;
+            while let Some(r) = rows.next()? {
+                let Some(author) = blob_key(r.get_ref(0)?.as_blob()?) else {
+                    continue;
+                };
+                let at = r.get::<_, i64>(1)? as u64;
+                f(author, at, r.get_ref(2)?.as_blob()?.as_chunks::<32>().0);
+            }
+            Ok(())
+        })
+    }
+
+    /// Whose contact lists are saved.
+    pub(crate) fn trust_authors(&self, account: &str, kind: u16) -> Result<HashSet<Key>> {
+        self.db.with(|c| {
+            c.prepare("SELECT author FROM trust_lists WHERE account = ?1 AND kind = ?2")?
+                .query_map(params![account, kind], |r| r.get::<_, Vec<u8>>(0))?
+                .filter_map(|a| a.map(|a| blob_key(&a)).transpose())
+                .collect()
+        })
+    }
+
+    /// Forget the lists of people you no longer follow.
+    pub(crate) fn drop_trust_lists(&self, account: &str, authors: &[Key]) -> Result<()> {
+        self.db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for a in authors {
+                tx.execute(
+                    "DELETE FROM trust_lists WHERE account = ?1 AND author = ?2",
+                    params![account, &a[..]],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// When your network was last read in full; `None` if you're new here,
+    /// `Some(0)` if only your own follow list is known.
+    pub(crate) fn trust_refreshed(&self, account: &str) -> Result<Option<u64>> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT refreshed_at FROM trust_state WHERE account = ?1",
+                [account],
+                |r| r.get::<_, i64>(0).map(|n| n as u64),
+            )
+            .optional()
+        })
+    }
+
+    pub(crate) fn set_trust_refreshed(&self, account: &str, at: u64) -> Result<()> {
+        self.db.with(|c| {
+            c.execute(
+                "INSERT INTO trust_state (account, refreshed_at) VALUES (?1, ?2)
+                 ON CONFLICT(account) DO UPDATE
+                   SET refreshed_at = MAX(refreshed_at, excluded.refreshed_at)",
+                params![account, at as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub(crate) fn put_score(&self, author: &Key, s: &Scored) -> Result<()> {
+        self.db.with(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO nspam_scores (author, score, notes, scored_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![&author[..], s.score, s.notes as i64, s.at as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Every score newer than `since`; older ones are deleted.
+    pub(crate) fn scores(&self, since: u64) -> Result<Vec<(Key, Scored)>> {
+        self.db.with(|c| {
+            c.execute(
+                "DELETE FROM nspam_scores WHERE scored_at < ?1",
+                [since as i64],
+            )?;
+            c.prepare("SELECT author, score, notes, scored_at FROM nspam_scores")?
+                .query_map([], |r| {
+                    Ok((
+                        blob_key(&r.get::<_, Vec<u8>>(0)?).unwrap_or_default(),
+                        Scored {
+                            score: r.get(1)?,
+                            notes: r.get::<_, i64>(2)? as usize,
+                            at: r.get::<_, i64>(3)? as u64,
+                        },
+                    ))
+                })?
+                .collect()
         })
     }
 

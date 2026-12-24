@@ -7,7 +7,10 @@ repository.workspace = true
 
 [dependencies]
 futures = "0.3.34"
+libc = "0.2"
 nostr-sdk = "0.45"
+# Nevermore's trust rules and the nspam model (pure logic, no I/O).
+nm-trust = { git = "https://github.com/derekross/nevermore.git", rev = "3aa00f46c8bf94f6674e2fa005f3a7549ff1f441" }
 opal-core = { path = "../opal-core" }
 rusqlite = "0.40.2"
 serde = { version = "1.0.229", features = ["derive"] }

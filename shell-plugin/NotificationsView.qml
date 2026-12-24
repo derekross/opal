@@ -25,8 +25,25 @@ Column {
 
   signal opened()
 
+  // Showing what the spam filter set aside instead of the Inbox.
+  property bool showFiltered: false
+  readonly property var filteredAll: {
+    var all = svc ? svc.filteredNotifications : []
+    return svc && !svc.canReadDms ? all.filter(function(n) { return n.type !== "dm" }) : all
+  }
+  onFilteredAllChanged: if (filteredAll.length === 0) showFiltered = false
+  function why(reason) {
+    return {
+      flagged: "Muted or reported by people you follow",
+      flooding: "Posting the same thing repeatedly",
+      hashtags: "Too many hashtags",
+      spam: "Likely spam",
+      network: "Outside your network"
+    }[reason] || "Filtered"
+  }
+
   readonly property var items: {
-    var all = svc ? svc.notifications : []
+    var all = showFiltered ? filteredAll : (svc ? svc.notifications : [])
     if (svc && !svc.canReadDms) all = all.filter(function(n) { return n.type !== "dm" })
     if (filter !== "all") all = all.filter(function(n) {
       if (filter === "replies") return n.type === "reply" || n.type === "mention"
@@ -69,7 +86,7 @@ Column {
   Timer {
     id: readTimer
     interval: 1500
-    running: root.visible && root.panelOpen && !!root.svc && root.svc.unread > 0
+    running: root.visible && root.panelOpen && !root.showFiltered && !!root.svc && root.svc.unread > 0
     onTriggered: root.svc.call("notifications.mark_read", null)
   }
   Timer {
@@ -117,7 +134,7 @@ Column {
     color: root.dim
     font.family: Style.font.family
     font.pixelSize: Style.font.bodySmall
-    text: "Nothing yet. New replies, mentions, reactions, zaps and messages show up here."
+    text: root.showFiltered ? "Nothing here." : "Nothing yet. New replies, mentions, reactions, zaps and messages show up here."
   }
 
   Repeater {
@@ -128,7 +145,9 @@ Column {
       readonly property var muting: root.svc ? root.svc.pendingMutes[modelData.author] : undefined
       readonly property bool canMute: !!root.svc && modelData.author !== (root.st.status || {}).account
       property bool muteHovered: false
-      readonly property bool showMute: canMute && !muting && (rowMouse.containsMouse || muteHovered)
+      readonly property bool showMute: canMute && !muting && (rowMouse.containsMouse || muteHovered || notSpamHovered)
+      property bool notSpamHovered: false
+      readonly property bool showNotSpam: showMute && !!modelData.filtered
       width: root.width
       foreground: root.foreground
       current: modelData.unread && !muting
@@ -209,6 +228,7 @@ Column {
           Text {
             textFormat: Text.PlainText
             width: parent.width - (item.showMute ? muteButton.width : 0)
+              - (item.showNotSpam ? notSpamButton.width : 0)
             elide: Text.ElideRight
             color: root.foreground
             font.family: Style.font.family
@@ -244,6 +264,7 @@ Column {
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
             text: U.ago(modelData.created_at, root.nowMs)
+              + (modelData.filtered ? " · " + root.why(modelData.filtered) : "")
           }
         }
       }
@@ -275,12 +296,35 @@ Column {
           root.svc.mute(item.modelData.author, root.name(item.modelData))
         }
       }
+      PanelActionButton {
+        id: notSpamButton
+        anchors.top: parent.top
+        anchors.right: muteButton.left
+        anchors.topMargin: Style.space(4)
+        visible: item.showNotSpam
+        iconText: "󰄬"
+        tooltipText: "Not spam: always show " + root.name(item.modelData)
+        foreground: root.dim
+        hoverColor: root.foreground
+        onHovered: function(h) { item.notSpamHovered = h }
+        onClicked: {
+          item.notSpamHovered = false
+          root.svc.setNotSpam(item.modelData.author, root.name(item.modelData), true)
+        }
+      }
     }
+  }
+
+  Button {
+    visible: root.showFiltered || root.filteredAll.length > 0
+    text: root.showFiltered ? "Back to Inbox" : "Filtered (" + root.filteredAll.length + ")"
+    foreground: root.dim
+    onClicked: root.showFiltered = !root.showFiltered
   }
 
   Row {
     spacing: Style.space(8)
-    visible: root.items.length > 0
+    visible: root.items.length > 0 && !root.showFiltered
     Button {
       text: "Mark all read"
       iconText: "󰄹"

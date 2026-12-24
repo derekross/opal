@@ -173,6 +173,16 @@ pub struct NotificationsConfig {
     pub min_zap_sats: u64,
     /// Extra hex pubkeys to hide, on top of your NIP-51 mute list.
     pub blocked: Vec<String>,
+    /// Keep likely spam from strangers out of popups and the unread count
+    /// (web of trust and nspam). Off: nothing is judged or looked up.
+    pub spam_filter: bool,
+    /// With the filter on: also keep out everyone outside your network
+    /// (people you follow and people they follow).
+    pub network_only: bool,
+    /// Raw nspam score (0 to 1) at or above which an author counts as spam.
+    pub nspam_threshold: f64,
+    /// Hex pubkeys you marked "not spam": the filter never applies to them.
+    pub safelist: Vec<String>,
     /// Relays used to find your relay list and profiles.
     pub bootstrap_relays: Vec<String>,
 }
@@ -187,6 +197,10 @@ impl Default for NotificationsConfig {
             dm_previews: false,
             min_zap_sats: 0,
             blocked: Vec::new(),
+            spam_filter: true,
+            network_only: false,
+            nspam_threshold: 0.9,
+            safelist: Vec::new(),
             bootstrap_relays: DEFAULT_BOOTSTRAP_RELAYS
                 .iter()
                 .map(|s| s.to_string())

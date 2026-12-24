@@ -1748,6 +1748,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81c353b400a5503efdcf398f11a83fb7aa84f59f5d76fc4bf5bbc1e4f5366caa"
 
 [[package]]
+name = "nm-trust"
+version = "1.0.19"
+source = "git+https://github.com/derekross/nevermore.git?rev=3aa00f46c8bf94f6674e2fa005f3a7549ff1f441#3aa00f46c8bf94f6674e2fa005f3a7549ff1f441"
+dependencies = [
+ "flate2",
+ "nostr",
+ "regex",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "nostr"
 version = "0.45.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2051,6 +2063,8 @@ name = "opal-notify"
 version = "0.3.15"
 dependencies = [
  "futures",
+ "libc",
+ "nm-trust",
  "nostr-sdk",
  "opal-core",
  "rusqlite",

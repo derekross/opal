@@ -325,6 +325,92 @@ Column {
       onClicked: root.set({ notifications: { dm_previews: !checked } })
     }
 
+    Toggle {
+      width: parent.width - parent.leftPadding
+      label: "Filter spam"
+      description: "Keeps likely spam from people you don't follow out of popups and the unread count. It stays in the Inbox under Filtered."
+      checked: parent.n.spam_filter !== false
+      foreground: root.foreground
+      onClicked: root.set({ notifications: { spam_filter: !checked } })
+    }
+    Toggle {
+      readonly property var f: root.svc && root.svc.notifyStatus.status ? (root.svc.notifyStatus.status.filter || ({})) : ({})
+      width: parent.width - parent.leftPadding
+      visible: parent.n.spam_filter !== false
+      label: "Only from my network"
+      description: "Also filters everyone except people you follow and people they follow"
+        + (checked && f.enabled && !f.network_ready ? ". Starts once your network has been read." : "")
+      checked: parent.n.network_only === true
+      foreground: root.foreground
+      onClicked: root.set({ notifications: { network_only: !checked } })
+    }
+
+    PanelSectionHeader {
+      text: "NOT SPAM"
+      foreground: root.dim
+      visible: safeList.visible
+    }
+    Column {
+      id: safeList
+      width: parent.width - parent.leftPadding
+      visible: parent.n.spam_filter !== false && all.length > 0
+      spacing: Style.space(2)
+      property bool showAll: false
+      readonly property var all: root.svc ? root.svc.safelist : []
+
+      Repeater {
+        model: safeList.showAll ? safeList.all : safeList.all.slice(0, 5)
+        delegate: Item {
+          id: safeRow
+          required property var modelData
+          readonly property string label: modelData.name || U.shortKey(modelData.npub || modelData.pubkey)
+          width: safeList.width
+          implicitHeight: Style.space(34)
+
+          Avatar {
+            id: safeAvatar
+            svc: root.svc
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            size: Style.space(24)
+            width: size
+            height: size
+            picture: safeRow.modelData.picture || ""
+            foreground: root.foreground
+          }
+          Text {
+            textFormat: Text.PlainText
+            anchors.left: safeAvatar.right
+            anchors.leftMargin: Style.space(10)
+            anchors.right: safeRemove.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            elide: Text.ElideRight
+            color: root.foreground
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            text: safeRow.label
+          }
+          PanelActionButton {
+            id: safeRemove
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            iconText: "󰅖"
+            tooltipText: "Remove: let the filter judge them again"
+            foreground: root.dim
+            hoverColor: root.foreground
+            onClicked: root.svc.setNotSpam(safeRow.modelData.pubkey, safeRow.label, false)
+          }
+        }
+      }
+      Button {
+        visible: safeList.all.length > 5
+        text: safeList.showAll ? "Show fewer" : "Show all " + safeList.all.length
+        foreground: root.dim
+        onClicked: safeList.showAll = !safeList.showAll
+      }
+    }
+
     PanelSectionHeader {
       text: "MUTED"
       foreground: root.dim

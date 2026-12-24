@@ -119,6 +119,9 @@ enum Cmd {
         /// Mark everything as read afterwards.
         #[arg(long)]
         read: bool,
+        /// Show what the spam filter set aside, and why.
+        #[arg(long, conflicts_with = "read")]
+        filtered: bool,
     },
     /// Turn a module on or off.
     Module {
@@ -449,15 +452,24 @@ async fn run() -> Result<()> {
                 );
             }
         }
-        Cmd::Inbox { limit, read } => {
+        Cmd::Inbox {
+            limit,
+            read,
+            filtered,
+        } => {
             let l = c
-                .call("notifications.list", json!({"limit": limit}))
+                .call(
+                    "notifications.list",
+                    json!({"limit": limit, "filtered": filtered}),
+                )
                 .await?;
             if cli.json {
                 out(&l);
             } else {
                 let items = l.as_array().cloned().unwrap_or_default();
-                if items.is_empty() {
+                if items.is_empty() && filtered {
+                    println!("Nothing filtered.");
+                } else if items.is_empty() {
                     println!(
                         "Nothing yet (is the notifications module on? `opal module notifications on`)"
                     );
@@ -482,10 +494,10 @@ async fn run() -> Result<()> {
                     };
                     println!(
                         "{} {:<20} {:<18} {}",
-                        if n["unread"] == json!(true) {
-                            "•"
-                        } else {
-                            " "
+                        match n["filtered"].as_str() {
+                            Some(why) => format!("{why:<9}"),
+                            None if n["unread"] == json!(true) => "•".into(),
+                            None => " ".into(),
                         },
                         who.chars().take(20).collect::<String>(),
                         what,

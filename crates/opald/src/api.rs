@@ -293,12 +293,12 @@ pub async fn dispatch(app: &Arc<App>, peer: &Peer, method: &str, params: Value) 
                 require_passphrase(app, p.passphrase.as_ref()).await?;
             }
             let now = Timestamp::now().as_secs();
-            let Some(until) = p.remember.unwrap_or(Remember::Always).until(now) else {
+            let Some(until) = remember.until(now) else {
                 bail!("a saved rule needs a duration other than \"once\"");
             };
             store(app)?.put_rule(&Rule {
                 app_id: p.id.clone(),
-                method: Method::from(p.method.as_str()),
+                method,
                 kind: p.kind,
                 allow: p.allow,
                 until,
@@ -966,11 +966,16 @@ pub async fn dispatch(app: &Arc<App>, peer: &Peer, method: &str, params: Value) 
                 None => None,
             };
             drop(guard);
+            let filtered = match &status {
+                Some(s) => app.notify_store.filtered_count(&s.account)?,
+                None => 0,
+            };
             Ok(json!({
                 "enabled": enabled,
                 "running": status.is_some(),
                 "status": status,
                 "unread": app.unread_notifications().await,
+                "filtered": filtered,
                 "default_app": default_app_status(app).await,
                 "clients": opal_notify::links::CLIENTS
                     .iter()
@@ -983,15 +988,21 @@ pub async fn dispatch(app: &Arc<App>, peer: &Peer, method: &str, params: Value) 
             struct P {
                 limit: Option<u32>,
                 before: Option<u64>,
+                /// The ones the spam filter set aside, instead of the rest.
+                #[serde(default)]
+                filtered: bool,
             }
             let p: P = parse_or_default(params)?;
             let Some(account) = notify_account(app).await else {
                 return Ok(json!([]));
             };
             let opener = notify_opener(app).await;
-            let list = app
-                .notify_store
-                .list(&account, p.limit.unwrap_or(100), p.before)?;
+            let limit = p.limit.unwrap_or(100);
+            let list = if p.filtered {
+                app.notify_store.list_filtered(&account, limit, p.before)?
+            } else {
+                app.notify_store.list(&account, limit, p.before)?
+            };
             Ok(json!(
                 list.into_iter()
                     .map(|n| {
@@ -1169,6 +1180,41 @@ pub async fn dispatch(app: &Arc<App>, peer: &Peer, method: &str, params: Value) 
             }
             Ok(json!({"ok": true, "list": list, "why": if list == "opal" { why } else { None }}))
         }
+        // "Not spam": the filter leaves this person alone from now on (or,
+        // with `undo`, judges them again).
+        "notifications.not_spam" => {
+            #[derive(Deserialize)]
+            struct P {
+                pubkey: String,
+                #[serde(default)]
+                undo: bool,
+            }
+            let p: P = parse(params)?;
+            let target = PublicKey::parse(&p.pubkey)?;
+            {
+                let mut guard = app.config.write().await;
+                let mut new = guard.clone();
+                let list = &mut new.notifications.safelist;
+                list.retain(|x| !PublicKey::parse(x).is_ok_and(|pk| pk == target));
+                if !p.undo {
+                    list.push(target.to_hex());
+                }
+                new.save_to(&app.config_path)?;
+                *guard = new;
+            }
+            crate::modules::reconcile(app).await;
+            Ok(json!({"ok": true}))
+        }
+        "notifications.safelist" => {
+            let list = app.config.read().await.notifications.safelist.clone();
+            Ok(json!(
+                list.iter()
+                    .rev()
+                    .filter_map(|p| PublicKey::parse(p).ok())
+                    .map(|pk| person(app, &pk.to_hex()))
+                    .collect::<Vec<_>>()
+            ))
+        }
         "notifications.mutes" => {
             let mut out = Vec::new();
             if let Some(handle) = notify_handle(app).await {
@@ -1188,14 +1234,9 @@ pub async fn dispatch(app: &Arc<App>, peer: &Peer, method: &str, params: Value) 
             Ok(json!(
                 out.into_iter()
                     .map(|(pubkey, list)| {
-                        let profile = app.notify_store.profile(&pubkey).ok().flatten();
-                        let (name, picture) = profile
-                            .map(|(p, _)| (p.display_name.or(p.name), p.picture))
-                            .unwrap_or_default();
-                        let npub = PublicKey::from_hex(&pubkey)
-                            .ok()
-                            .and_then(|pk| pk.to_bech32().ok());
-                        json!({"pubkey": pubkey, "npub": npub, "list": list, "name": name, "picture": picture})
+                        let mut v = person(app, &pubkey);
+                        v["list"] = json!(list);
+                        v
                     })
                     .collect::<Vec<_>>()
             ))
@@ -1508,6 +1549,18 @@ impl Pk {
     }
 }
 
+/// Someone in a Settings list, with the profile Opal has for them.
+fn person(app: &App, pubkey: &str) -> Value {
+    let profile = app.notify_store.profile(pubkey).ok().flatten();
+    let (name, picture) = profile
+        .map(|(p, _)| (p.display_name.or(p.name), p.picture))
+        .unwrap_or_default();
+    let npub = PublicKey::from_hex(pubkey)
+        .ok()
+        .and_then(|pk| pk.to_bech32().ok());
+    json!({"pubkey": pubkey, "npub": npub, "name": name, "picture": picture})
+}
+
 /// The running notification engine's mute handle.
 async fn notify_handle(app: &App) -> Option<opal_notify::NotifyHandle> {
     app.notify.lock().await.as_ref().map(|(e, _)| e.handle())
@@ -1619,6 +1672,24 @@ mod tests {
         .await
         .unwrap();
         assert!(app.config.read().await.notifications.blocked.is_empty());
+
+        // "Not spam" and its undo, once each however often it's pressed.
+        for _ in 0..2 {
+            let p = json!({"pubkey": them.to_hex()});
+            call(&app, &ui(), "notifications.not_spam", p)
+                .await
+                .unwrap();
+        }
+        let list = call(&app, &ui(), "notifications.safelist", json!(null))
+            .await
+            .unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["pubkey"], them.to_hex());
+        let p = json!({"pubkey": them.to_bech32().unwrap(), "undo": true});
+        call(&app, &ui(), "notifications.not_spam", p)
+            .await
+            .unwrap();
+        assert!(app.config.read().await.notifications.safelist.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2419,6 +2490,11 @@ mod tests {
                 json!({"pubkey": "3f770d65d3a764a9c5cb503ae123e62ec7598ad035d836e2a810f3877a745b24"}),
             ),
             ("notifications.mutes", json!(null)),
+            (
+                "notifications.not_spam",
+                json!({"pubkey": "3f770d65d3a764a9c5cb503ae123e62ec7598ad035d836e2a810f3877a745b24"}),
+            ),
+            ("notifications.safelist", json!(null)),
         ] {
             let err = call(&app, &stranger, m, p).await.unwrap_err().to_string();
             assert_eq!(err, NEEDS_UI, "{m}");

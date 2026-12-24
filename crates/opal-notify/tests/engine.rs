@@ -997,3 +997,284 @@ async fn relays_that_challenge_once_deliver_dms_after_unlock() {
     assert_eq!(list[0].n.ntype, NotifType::Dm);
     engine.stop().await;
 }
+
+// ── Spam filter ─────────────────────────────────────────────────────────
+
+const AIRDROP: &str = "🚀🚀 FREE AIRDROP!!! Claim 1000 $NOSTR tokens now https://claim-nostr-airdrop.xyz/r?id=8812 💰💰";
+
+struct Filtering {
+    _relay: MockRelay,
+    url: RelayUrl,
+    publisher: Client,
+    me: Keys,
+    /// Someone `me` follows, and someone they follow.
+    friend: Keys,
+    friends_friend: Keys,
+    store: NotifyStore,
+}
+
+impl Filtering {
+    async fn new() -> Self {
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await;
+        let publisher = connected(&url).await;
+        let (me, friend, friends_friend) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let s = Self {
+            _relay: relay,
+            url,
+            publisher,
+            me,
+            friend,
+            friends_friend,
+            store: NotifyStore::new(Db::open_in_memory().unwrap()).unwrap(),
+        };
+        s.follow(&s.me, &[&s.friend]).await;
+        // Enough of a following to rank: 1 of your follows gives 22.
+        s.follow(&s.friend, &[&s.friends_friend]).await;
+        s
+    }
+
+    async fn follow(&self, who: &Keys, whom: &[&Keys]) {
+        let ev = EventBuilder::new(Kind::ContactList, "")
+            .tags(whom.iter().map(|k| Tag::public_key(k.public_key())))
+            .finalize(who)
+            .unwrap();
+        publish(&self.publisher, ev).await;
+    }
+
+    fn config(&self) -> NotificationsConfig {
+        NotificationsConfig {
+            bootstrap_relays: vec![self.url.to_string()],
+            ..Default::default()
+        }
+    }
+
+    /// Read-only (no key): the filter needs none.
+    fn start(&self, config: NotificationsConfig) -> NotifyEngine {
+        NotifyEngine::start(NotifyParams {
+            account: self.me.public_key(),
+            config,
+            store: self.store.clone(),
+            vault: None,
+        })
+    }
+
+    async fn ready(&self, engine: &NotifyEngine) {
+        for _ in 0..100 {
+            let st = engine.status().await;
+            if st.synced && st.filter.network_ready {
+                assert_eq!((st.filter.follows, st.filter.network), (1, 1));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the network was never read");
+    }
+
+    async fn mention(&self, from: &Keys, text: &str) -> EventId {
+        let ev = tagged(from, Kind::TextNote, text, &self.me.public_key(), vec![]);
+        let id = ev.id;
+        publish(&self.publisher, ev).await;
+        id
+    }
+
+    fn account(&self) -> String {
+        self.me.public_key().to_hex()
+    }
+
+    fn shown(&self) -> Vec<String> {
+        let l = self.store.list(&self.account(), 100, None).unwrap();
+        l.into_iter().map(|n| n.n.id).collect()
+    }
+
+    fn filtered(&self) -> Vec<(String, String)> {
+        let l = self.store.list_filtered(&self.account(), 100, None);
+        l.unwrap()
+            .into_iter()
+            .map(|n| (n.n.id, n.filtered.unwrap()))
+            .collect()
+    }
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..120 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out: {what}");
+}
+
+/// Ids announced as new (what pops up) so far.
+fn announced(events: &mut broadcast::Receiver<NotifyEvent>) -> Vec<String> {
+    let mut out = vec![];
+    while let Ok(ev) = events.try_recv() {
+        if let NotifyEvent::New { notification, .. } = ev {
+            out.push(notification.id);
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn spam_is_set_aside_and_never_announced() {
+    let f = Filtering::new().await;
+    let (spammer, stranger) = (Keys::generate(), Keys::generate());
+    // What they posted before, for the model to go by.
+    for i in 0..6u64 {
+        let at = Timestamp::from(Timestamp::now().as_secs() - 1000 * (i + 1));
+        let ev = EventBuilder::new(Kind::TextNote, AIRDROP)
+            .tags([
+                Tag::event(EventId::from_byte_array([1; 32])),
+                Tag::public_key(f.friend.public_key()),
+            ])
+            .custom_created_at(at)
+            .finalize(&spammer)
+            .unwrap();
+        publish(&f.publisher, ev).await;
+    }
+    let engine = f.start(f.config());
+    f.ready(&engine).await;
+    let mut events = engine.subscribe();
+
+    let spam = f.mention(&spammer, AIRDROP).await.to_hex();
+    let hello = f.mention(&stranger, "gm").await.to_hex();
+    // The same text is fine from someone you follow.
+    let friend = f.mention(&f.friend, AIRDROP).await.to_hex();
+    until("both strangers judged", || {
+        f.shown().len() == 2 && f.filtered().len() == 1
+    })
+    .await;
+    assert_eq!(f.filtered(), vec![(spam.clone(), "spam".to_string())]);
+    let new = announced(&mut events);
+    assert!(new.contains(&hello) && new.contains(&friend), "{new:?}");
+    assert!(!new.contains(&spam));
+    assert_eq!(f.store.unread_count(&f.account()).unwrap(), 2);
+    assert_eq!(f.store.filtered_count(&f.account()).unwrap(), 1);
+
+    // Off: everything is back. On again: judged again, from saved scores.
+    let mut cfg = f.config();
+    cfg.spam_filter = false;
+    engine.handle().set_filter((&cfg).into());
+    until("off shows everything", || f.shown().len() == 3).await;
+    assert!(!engine.status().await.filter.enabled);
+    engine.handle().set_filter((&f.config()).into());
+    until("on filters again", || f.filtered().len() == 1).await;
+    // "Not spam" brings them back for good.
+    cfg = f.config();
+    cfg.safelist = vec![spammer.public_key().to_hex()];
+    engine.handle().set_filter((&cfg).into());
+    until("not spam", || f.shown().len() == 3).await;
+    // (Different text: the same one in the same second is the same event.)
+    f.mention(&spammer, &format!("{AIRDROP} again")).await;
+    until("not spam from now on", || f.shown().len() == 4).await;
+    assert!(
+        !announced(&mut events).contains(&spam),
+        "moving old ones around never pops up"
+    );
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn only_from_my_network() {
+    let f = Filtering::new().await;
+    let stranger = Keys::generate();
+    let engine = f.start(NotificationsConfig {
+        network_only: true,
+        ..f.config()
+    });
+    f.ready(&engine).await;
+    let known = f
+        .mention(&f.friends_friend, "hello from afar")
+        .await
+        .to_hex();
+    let me = f.me.public_key();
+    publish(
+        &f.publisher,
+        tagged(&stranger, Kind::Reaction, "🔥", &me, vec![]),
+    )
+    .await;
+    until("judged", || f.shown().len() == 1 && f.filtered().len() == 1).await;
+    assert_eq!(f.shown(), vec![known]);
+    assert_eq!(f.filtered()[0].1, "network");
+    engine.stop().await;
+
+    // After a restart the saved network counts from the first moment, even
+    // with no relay to read it from again.
+    let engine = f.start(NotificationsConfig {
+        network_only: true,
+        bootstrap_relays: vec!["ws://127.0.0.1:9".into()],
+        ..Default::default()
+    });
+    // Every connection attempt has to time out first.
+    for _ in 0..400 {
+        if engine.status().await.synced {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let st = engine.status().await;
+    assert!(st.synced && st.filter.network_ready);
+    assert_eq!((f.shown().len(), f.filtered().len()), (1, 1));
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn repeating_the_same_text_is_filtered_retroactively() {
+    let f = Filtering::new().await;
+    let flooder = Keys::generate();
+    let engine = f.start(f.config());
+    f.ready(&engine).await;
+    let text = "an ordinary sentence, long enough to count as a real one, sent over and over";
+    for i in 0..6u64 {
+        let ev = EventBuilder::new(Kind::TextNote, text)
+            .tag(Tag::public_key(f.me.public_key()))
+            .custom_created_at(Timestamp::from(Timestamp::now().as_secs() - i))
+            .finalize(&flooder)
+            .unwrap();
+        publish(&f.publisher, ev).await;
+    }
+    until("all copies", || f.filtered().len() == 6).await;
+    assert!(f.filtered().iter().all(|(_, why)| why == "flooding"));
+    assert!(f.shown().is_empty());
+    engine.stop().await;
+}
+
+/// A relay that connects but never answers: the notification is late, not
+/// lost.
+#[tokio::test]
+async fn a_stranger_is_shown_when_a_relay_never_answers() {
+    let f = Filtering::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                use futures::StreamExt;
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            });
+        }
+    });
+    let engine = f.start(NotificationsConfig {
+        bootstrap_relays: vec![f.url.to_string(), silent],
+        ..Default::default()
+    });
+    // Your follows are known (from the other relay), so strangers are judged.
+    for _ in 0..400 {
+        let st = engine.status().await;
+        if st.synced && st.filter.follows == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(engine.status().await.filter.follows, 1);
+    let mut events = engine.subscribe();
+    let id = f.mention(&Keys::generate(), "hello").await.to_hex();
+    until("shown anyway", || f.shown() == vec![id.clone()]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(announced(&mut events), vec![id]);
+    engine.stop().await;
+}
