@@ -95,10 +95,16 @@ const MIGRATIONS: &[&str] = &[
         WHERE m.account = notifications.account AND m.filtered IS NOT NULL
           AND m.created_at > notifications.created_at) < 200;
 "#,
+    // That was a guess, and a wrong one lets spam push out something that was
+    // listed before a setting filtered it. 2 is "stored before this was
+    // recorded": outside both limits, see `insert_judged`.
+    "UPDATE notifications SET kept = 2;",
 ];
 
 /// Keep this many notifications per account, whether or not a filter setting
-/// hides some of them now: changing it back has to bring them back.
+/// hides some of them now: changing it back has to bring them back. What was
+/// stored before arrival was recorded (`kept` = 2) goes once this many newer
+/// ones have arrived unfiltered since; spam never pushes it out.
 const KEEP: i64 = 500;
 /// And this many that arrived filtered, counted apart so spam can't push out
 /// the rest.
@@ -131,6 +137,7 @@ pub(crate) struct Judgeable {
     pub author: String,
     pub signal: Option<String>,
     pub filtered: Option<String>,
+    /// Not one that arrived filtered.
     pub kept: bool,
 }
 
@@ -217,6 +224,14 @@ impl NotifyStore {
                        SELECT id FROM notifications WHERE account = ?1 AND kept = 1
                        ORDER BY created_at DESC LIMIT ?2)",
                     params![account, KEEP],
+                )?;
+                // Compares with nothing, so deletes nothing, until there are
+                // that many.
+                c.execute(
+                    "DELETE FROM notifications WHERE account = ?1 AND kept = 2 AND created_at < (
+                       SELECT created_at FROM notifications WHERE account = ?1 AND kept = 1
+                       ORDER BY created_at DESC LIMIT 1 OFFSET ?2)",
+                    params![account, KEEP - 1],
                 )?;
                 c.execute(
                     "DELETE FROM notifications WHERE account = ?1 AND kept = 0 AND filtered IS NOT ?3 AND id NOT IN (
@@ -381,7 +396,8 @@ impl NotifyStore {
             for v in verdicts {
                 tx.execute(
                     "UPDATE notifications SET filtered = ?3,
-                       kept = kept OR ?4 OR (filtered IS ?5 AND ?3 IS NULL)
+                       kept = CASE WHEN kept = 0 AND (?4 OR (filtered IS ?5 AND ?3 IS NULL))
+                              THEN 1 ELSE kept END
                      WHERE account = ?1 AND id = ?2",
                     params![account, v.id, v.filtered, v.keep, CHECKING],
                 )?;
@@ -866,40 +882,69 @@ mod tests {
         assert!(kept("spam"));
     }
 
-    #[test]
-    fn upgrading_keeps_what_was_there() {
+    /// A store upgraded from schema `version`, holding 500 notifications
+    /// (`a0`..) of which a setting has filtered the newest 150, and 50 that
+    /// arrived as spam (`s0`..).
+    fn upgraded_from(version: usize) -> NotifyStore {
         let db = Db::open_in_memory().unwrap();
         db.migrate("notify", &MIGRATIONS[..2]).unwrap();
         db.with(|c| {
-            for i in 0..500 {
-                // The oldest 300 were filtered by a setting just before the
-                // upgrade, on top of 200 that arrived filtered.
-                let filtered = (i < 300).then_some("network");
-                for (id, at, f) in [
-                    (format!("a{i}"), i, filtered),
-                    (format!("s{i}"), 1000 + i, Some("spam")),
-                ] {
-                    if id.starts_with('s') && i >= 200 {
-                        continue;
-                    }
-                    c.execute(
-                        "INSERT INTO notifications
-                           (id, account, type, kind, author, created_at, detail, received_at, filtered)
-                         VALUES (?1, 'me', 'reply', 1, 'x', ?2, '', 1, ?3)",
-                        params![id, at, f],
-                    )?;
-                }
+            let rows = (0..500)
+                .map(|i| (format!("a{i}"), i, (i >= 350).then_some("network")))
+                .chain((0..50).map(|i| (format!("s{i}"), i, Some("spam"))));
+            for (id, at, filtered) in rows {
+                c.execute(
+                    "INSERT INTO notifications
+                       (id, account, type, kind, author, created_at, detail, received_at, filtered)
+                     VALUES (?1, 'me', 'reply', 1, 'x', ?2, '', 1, ?3)",
+                    params![id, at, filtered],
+                )?;
             }
             Ok(())
         })
         .unwrap();
-        let s = NotifyStore::new(db).unwrap();
-        let rows = s.judgeable("me").unwrap();
-        assert_eq!(rows.len(), 700);
-        assert!(rows.iter().all(|r| r.kept == r.id.starts_with('a')));
-        let spam = n("another", NotifType::Reply, 5000);
-        s.insert_judged("me", &spam, 1, None, Some("spam")).unwrap();
-        assert_eq!(s.judgeable("me").unwrap().len(), 700);
+        db.migrate("notify", &MIGRATIONS[..version]).unwrap();
+        NotifyStore::new(db).unwrap()
+    }
+
+    #[test]
+    fn upgrading_loses_nothing_to_later_spam() {
+        // 2 is up to v0.3.17, 3 is v0.3.18.
+        for version in [2, 3] {
+            let s = upgraded_from(version);
+            for i in 0..600 {
+                let spam = n(&format!("new{i}"), NotifType::Reply, 1000 + i);
+                s.insert_judged("me", &spam, 1, None, Some("spam")).unwrap();
+            }
+            // The setting is changed back.
+            let back: Vec<_> = (350..500).map(|i| verdict(format!("a{i}"), None)).collect();
+            s.set_filtered("me", &back).unwrap();
+            s.insert("me", &n("after", NotifType::Reply, 5000), 1)
+                .unwrap();
+            assert_eq!(s.list("me", 500, None).unwrap().len(), 500);
+            let rows = s.judgeable("me").unwrap();
+            let shown = |r: &&Judgeable| r.id.starts_with('a') && r.filtered.is_none();
+            assert_eq!(rows.iter().filter(shown).count(), 501, "from {version}");
+            assert_eq!(rows.len(), 501 + 50 + 200);
+        }
+    }
+
+    #[test]
+    fn what_was_there_before_the_upgrade_ages_out() {
+        let s = upgraded_from(3);
+        let old = |s: &NotifyStore| {
+            let rows = s.judgeable("me").unwrap();
+            rows.iter().filter(|r| !r.id.starts_with("new")).count()
+        };
+        for i in 0..499 {
+            s.insert("me", &n(&format!("new{i}"), NotifType::Reply, 1000 + i), 1)
+                .unwrap();
+        }
+        assert_eq!(old(&s), 550);
+        s.insert("me", &n("new499", NotifType::Reply, 2000), 1)
+            .unwrap();
+        assert_eq!(old(&s), 0);
+        assert_eq!(s.judgeable("me").unwrap().len(), 500);
     }
 
     #[test]
