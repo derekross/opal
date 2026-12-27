@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use opal_core::ipc::{IpcMessage, IpcRequest};
 use opal_core::paths;
+use opal_core::text::terminal_line;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -246,7 +247,7 @@ impl Conn {
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
-        eprintln!("opal: {e:#}");
+        eprintln!("opal: {}", terminal_line(&format!("{e:#}")));
         std::process::exit(1);
     }
 }
@@ -256,7 +257,7 @@ async fn run() -> Result<()> {
     let socket = cli.socket.clone().unwrap_or_else(paths::socket_path);
     let mut c = Conn::open(&socket).await?;
     let out = |v: &Value| {
-        println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+        println!("{}", json_text(v));
     };
 
     match cli.cmd {
@@ -327,9 +328,10 @@ async fn run() -> Result<()> {
                 let r = c
                     .call("nostrconnect.accept", json!({"uri": uri, "grant": grant}))
                     .await?;
+                let r = plain(r);
                 println!("Connected {}", r["display_name"].as_str().unwrap_or("app"));
             } else {
-                let r = c.call("nostrconnect.offer", json!({"uri": uri})).await?;
+                let r = plain(c.call("nostrconnect.offer", json!({"uri": uri})).await?);
                 let name = r["name"].as_str().unwrap_or("An app");
                 println!("{name} wants to connect. Approve it in the Opal panel.");
             }
@@ -349,7 +351,7 @@ async fn run() -> Result<()> {
                 .await?;
             println!(
                 "Renamed to {}.",
-                r["display_name"].as_str().unwrap_or_default()
+                terminal_line(r["display_name"].as_str().unwrap_or_default())
             );
         }
         Cmd::Revoke { id } => {
@@ -368,7 +370,7 @@ async fn run() -> Result<()> {
             if cli.json {
                 out(&p);
             } else {
-                for pr in p.as_array().into_iter().flatten() {
+                for pr in plain(p).as_array().into_iter().flatten() {
                     println!(
                         "{}  {}  {} {}",
                         pr["id"].as_str().unwrap_or(""),
@@ -392,7 +394,7 @@ async fn run() -> Result<()> {
             }
         }
         Cmd::Watch { who } => {
-            let r = c.call("identity.watch", json!({"input": who})).await?;
+            let r = plain(c.call("identity.watch", json!({"input": who})).await?);
             println!(
                 "Watching {}{}",
                 r["nip05"]
@@ -424,7 +426,7 @@ async fn run() -> Result<()> {
             println!("Status cleared.");
         }
         Cmd::Plays { limit } => {
-            let st = c.call("status.get", json!(null)).await?;
+            let st = plain(c.call("status.get", json!(null)).await?);
             if let Some(why) = st["blocked"].as_str() {
                 println!("Status module: {why}");
             }
@@ -442,7 +444,7 @@ async fn run() -> Result<()> {
                     }
                 );
             }
-            let plays = c.call("scrobbles.recent", json!({"limit": limit})).await?;
+            let plays = plain(c.call("scrobbles.recent", json!({"limit": limit})).await?);
             for p in plays.as_array().into_iter().flatten() {
                 println!(
                     "  {}  {} — {}",
@@ -475,39 +477,7 @@ async fn run() -> Result<()> {
                     );
                 }
                 for n in items {
-                    let who = n["author_name"]
-                        .as_str()
-                        .map(String::from)
-                        .unwrap_or_else(|| {
-                            n["author"]
-                                .as_str()
-                                .unwrap_or("")
-                                .chars()
-                                .take(10)
-                                .collect()
-                        });
-                    let what = match n["type"].as_str().unwrap_or("") {
-                        "zap" => format!("zapped {} sats", n["sats"].as_u64().unwrap_or(0)),
-                        "reaction" => format!("reacted {}", n["detail"].as_str().unwrap_or("")),
-                        "dm" => "sent a message".into(),
-                        t => t.to_string(),
-                    };
-                    println!(
-                        "{} {:<20} {:<18} {}",
-                        match n["filtered"].as_str() {
-                            Some(why) => format!("{why:<9}"),
-                            None if n["unread"] == json!(true) => "•".into(),
-                            None => " ".into(),
-                        },
-                        who.chars().take(20).collect::<String>(),
-                        what,
-                        n["detail"]
-                            .as_str()
-                            .unwrap_or("")
-                            .chars()
-                            .take(60)
-                            .collect::<String>()
-                    );
+                    println!("{}", inbox_line(&plain(n)));
                 }
             }
             if read {
@@ -528,7 +498,7 @@ async fn run() -> Result<()> {
             c.call("subscribe", json!(null)).await?;
             loop {
                 if let IpcMessage::Event(e) = c.read().await? {
-                    println!("{}", serde_json::to_string(&e)?);
+                    println!("{}", escape_controls(&serde_json::to_string(&e)?));
                 }
             }
         }
@@ -566,7 +536,7 @@ async fn account(c: &mut Conn, cmd: AccountCmd, raw: bool) -> Result<()> {
         AccountCmd::List => {
             let s = c.call("status", json!(null)).await?;
             if raw {
-                println!("{}", serde_json::to_string_pretty(&s["accounts"])?);
+                println!("{}", json_text(&s["accounts"]));
             } else {
                 print_accounts(&s);
             }
@@ -673,11 +643,79 @@ fn read_secret(prompt: &str) -> Result<String> {
     }
 }
 
+/// `v` with every string safe to print: names, notes and titles are other
+/// people's text, and a terminal obeys the escape sequences in it.
+fn plain(v: Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(terminal_line(&s)),
+        Value::Array(a) => Value::Array(a.into_iter().map(plain).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, plain(v))).collect()),
+        v => v,
+    }
+}
+
+/// JSON text with DEL and the C1 controls escaped too. The serializer escapes
+/// only what JSON requires (C0), and a terminal can obey C1 as well. They can
+/// only be inside strings, so the value stays the same.
+fn escape_controls(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if matches!(c, '\u{7f}'..='\u{9f}') {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn json_text(v: &Value) -> String {
+    escape_controls(&serde_json::to_string_pretty(v).unwrap_or_default())
+}
+
+/// One row of `opal inbox`; `n` has been through [`plain`].
+fn inbox_line(n: &Value) -> String {
+    let who = n["author_name"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| {
+            n["author"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(10)
+                .collect()
+        });
+    let what = match n["type"].as_str().unwrap_or("") {
+        "zap" => format!("zapped {} sats", n["sats"].as_u64().unwrap_or(0)),
+        "reaction" => format!("reacted {}", n["detail"].as_str().unwrap_or("")),
+        "dm" => "sent a message".into(),
+        t => t.to_string(),
+    };
+    format!(
+        "{} {:<20} {:<18} {}",
+        match n["filtered"].as_str() {
+            Some(why) => format!("{why:<9}"),
+            None if n["unread"] == json!(true) => "•".into(),
+            None => " ".into(),
+        },
+        who.chars().take(20).collect::<String>(),
+        what,
+        n["detail"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(60)
+            .collect::<String>()
+    )
+}
+
 /// opald is up but waiting for the Secret Service to be unlocked.
 const KEYRING_LOCKED: &str = "Opal is waiting for your keyring to be unlocked; \
      answer the keyring's prompt, or use Unlock keyring in the Opal panel";
 
 fn print_status(s: &Value) {
+    let s = &plain(s.clone());
     if s["keyring_locked"] == json!(true) {
         println!("{KEYRING_LOCKED}.");
         return;
@@ -708,7 +746,10 @@ fn print_status(s: &Value) {
 }
 
 fn print_accounts(s: &Value) {
-    let accounts = s["accounts"].as_array().cloned().unwrap_or_default();
+    let accounts = plain(s["accounts"].clone())
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     if accounts.is_empty() {
         println!("Accounts: none — add one with `opal account add`");
         return;
@@ -729,7 +770,7 @@ fn print_accounts(s: &Value) {
 }
 
 fn print_apps(apps: &Value) {
-    let list = apps.as_array().cloned().unwrap_or_default();
+    let list = plain(apps.clone()).as_array().cloned().unwrap_or_default();
     if list.is_empty() {
         println!("No apps yet. Create a login with `opal bunker`.");
         return;
@@ -752,7 +793,7 @@ fn print_apps(apps: &Value) {
 }
 
 fn print_log(l: &Value) {
-    for e in l.as_array().into_iter().flatten() {
+    for e in plain(l.clone()).as_array().into_iter().flatten() {
         let what = e["kind_label"]
             .as_str()
             .map(String::from)
@@ -780,4 +821,35 @@ fn print_qr(data: &str) -> Result<()> {
         .build();
     println!("{s}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOSTILE: &str = "x\u{1b}]0;owned\u{7}\u{1b}[2J\r\n\u{7f}\u{9b}31my";
+
+    #[test]
+    fn inbox_rows_print_no_control_characters() {
+        for (ntype, filtered) in [
+            ("reply", json!("spam")),
+            ("reaction", json!(null)),
+            ("mention", json!(null)),
+        ] {
+            let row = inbox_line(&plain(json!({
+                "type": ntype, "author": HOSTILE, "author_name": HOSTILE,
+                "detail": HOSTILE, "filtered": filtered, "unread": true,
+            })));
+            assert!(!row.contains(char::is_control), "{row:?}");
+            assert!(row.contains("]0;owned"), "the text itself stays: {row:?}");
+        }
+    }
+
+    #[test]
+    fn json_output_escapes_every_control_character() {
+        let v = json!({"detail": HOSTILE});
+        let text = json_text(&v);
+        assert!(!text.contains(|c: char| c.is_control() && c != '\n'));
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), v);
+    }
 }

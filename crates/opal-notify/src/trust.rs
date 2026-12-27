@@ -284,6 +284,13 @@ impl Trust {
         }
     }
 
+    /// Someone you follow or marked "Not spam": never filtered, whatever the
+    /// settings are.
+    pub fn is_trusted(&self, author: &Key, s: &FilterSettings) -> bool {
+        s.safelist.contains(author)
+            || (self.graph.known && matches!(self.graph.score(author).hop, Hop::Me | Hop::Follow))
+    }
+
     /// `text`: a reply or mention. What someone wrote says nothing about
     /// their reactions, zaps and messages, so those only get the rules about
     /// who they are.

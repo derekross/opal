@@ -20,7 +20,7 @@ use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::classify::{NotifType, Notification, classify};
-use crate::store::{CHECKING, NotifyStore};
+use crate::store::{CHECKING, NotifyStore, Verdict};
 use crate::trust::{
     FilterSettings, FilterStatus, Found as Looked, Graph, Judged, Lookups, Reason, Trust,
 };
@@ -1121,7 +1121,7 @@ impl Runner {
     /// Let go of held notifications that now have a verdict, or that have
     /// waited long enough (`expired`): those are shown.
     fn release(&mut self, expired: impl Fn(&Held) -> bool) {
-        let mut done: Vec<(String, Option<&'static str>)> = vec![];
+        let mut done: Vec<Verdict> = vec![];
         let mut show = vec![];
         for h in std::mem::take(&mut self.held) {
             let judged = self.trust.judge(
@@ -1135,10 +1135,16 @@ impl Runner {
                 continue;
             }
             let id = h.notification.id.clone();
-            if let Judged::Filter(r) = judged {
-                done.push((id, Some(r.as_str())));
-            } else {
-                done.push((id, None));
+            let filtered = match judged {
+                Judged::Filter(r) => Some(r.as_str()),
+                _ => None,
+            };
+            done.push(Verdict {
+                id,
+                filtered,
+                keep: false,
+            });
+            if filtered.is_none() {
                 show.push(h);
             }
         }
@@ -1167,7 +1173,7 @@ impl Runner {
             .collect();
         let rows = self.store.judgeable(&self.me_hex).unwrap_or_default();
         let now = Timestamp::now().as_secs();
-        let mut changed: Vec<(String, Option<&'static str>)> = vec![];
+        let mut changed: Vec<Verdict> = vec![];
         for r in rows.into_iter().filter(|r| !held.contains(&r.id)) {
             let Ok(pk) = PublicKey::from_hex(&r.author) else {
                 continue;
@@ -1183,8 +1189,13 @@ impl Runner {
                 Judged::Filter(reason) => Some(reason.as_str()),
                 _ => None,
             };
-            if r.filtered.as_deref() != filtered {
-                changed.push((r.id, filtered));
+            let keep = !r.kept && self.trust.is_trusted(&key, &self.filter);
+            if keep || r.filtered.as_deref() != filtered {
+                changed.push(Verdict {
+                    id: r.id,
+                    filtered,
+                    keep,
+                });
             }
         }
         if !changed.is_empty() && self.store.set_filtered(&self.me_hex, &changed).is_ok() {

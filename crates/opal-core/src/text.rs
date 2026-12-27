@@ -35,6 +35,15 @@ pub fn no_invisible(s: &str) -> String {
     s.chars().filter(|c| !is_invisible(*c)).collect()
 }
 
+/// `s` as one line for a terminal: without those characters, and with every
+/// control character (C0, DEL and C1, so no escape sequence) made a space.
+pub fn terminal_line(s: &str) -> String {
+    s.chars()
+        .filter(|c| !is_invisible(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,6 +57,15 @@ mod tests {
         assert_eq!(no_invisible("bob\u{2066}\u{200B}\u{00AD}"), "bob");
         // A payload in the tag block, which draws nothing of its own.
         assert_eq!(no_invisible("bo\u{E0073}b"), "bob");
+    }
+
+    #[test]
+    fn a_terminal_line_has_no_control_characters() {
+        assert_eq!(
+            terminal_line("a\u{1b}[2Jb\r\nc\u{7f}d\u{9b}31me\u{202E}f"),
+            "a [2Jb  c d 31mef"
+        );
+        assert_eq!(terminal_line("zażółć 日本語 🤙"), "zażółć 日本語 🤙");
     }
 
     #[test]

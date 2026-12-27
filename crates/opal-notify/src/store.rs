@@ -84,11 +84,24 @@ const MIGRATIONS: &[&str] = &[
         scored_at INTEGER NOT NULL
     );
 "#,
+    // Which limit a row counts toward: `kept` is 1 for what was listed when it
+    // arrived, and stays 1 when a setting filters it later. How older rows
+    // arrived isn't recorded; no more than 200 can have arrived filtered, so
+    // any past that were filtered by a setting.
+    r#"
+    ALTER TABLE notifications ADD COLUMN kept INTEGER NOT NULL DEFAULT 1;
+    UPDATE notifications SET kept = 0 WHERE filtered IS NOT NULL AND (
+        SELECT COUNT(*) FROM notifications m
+        WHERE m.account = notifications.account AND m.filtered IS NOT NULL
+          AND m.created_at > notifications.created_at) < 200;
+"#,
 ];
 
-/// Keep this many notifications per account.
+/// Keep this many notifications per account, whether or not a filter setting
+/// hides some of them now: changing it back has to bring them back.
 const KEEP: i64 = 500;
-/// And this many filtered ones, counted apart so spam can't push out the rest.
+/// And this many that arrived filtered, counted apart so spam can't push out
+/// the rest.
 const KEEP_FILTERED: i64 = 200;
 /// `filtered` while a stranger's score is being looked up: listed nowhere yet.
 pub(crate) const CHECKING: &str = "checking";
@@ -118,6 +131,15 @@ pub(crate) struct Judgeable {
     pub author: String,
     pub signal: Option<String>,
     pub filtered: Option<String>,
+    pub kept: bool,
+}
+
+/// A new verdict on a stored notification.
+pub(crate) struct Verdict {
+    pub id: String,
+    pub filtered: Option<&'static str>,
+    /// Count it with the ones that were never filtered from now on.
+    pub keep: bool,
 }
 
 /// One author's contact list, mute list or reports.
@@ -168,8 +190,8 @@ impl NotifyStore {
         let inserted = self.db.with(|c| {
             c.execute(
                 "INSERT OR IGNORE INTO notifications
-                   (id, account, type, kind, author, created_at, detail, ref_id, sats, media, relay, received_at, signal, filtered)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                   (id, account, type, kind, author, created_at, detail, ref_id, sats, media, relay, received_at, signal, filtered, kept)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14 IS NULL)",
                 params![
                     n.id,
                     account,
@@ -191,14 +213,14 @@ impl NotifyStore {
         if inserted {
             self.db.with(|c| {
                 c.execute(
-                    "DELETE FROM notifications WHERE account = ?1 AND filtered IS NULL AND id NOT IN (
-                       SELECT id FROM notifications WHERE account = ?1 AND filtered IS NULL
+                    "DELETE FROM notifications WHERE account = ?1 AND kept = 1 AND id NOT IN (
+                       SELECT id FROM notifications WHERE account = ?1 AND kept = 1
                        ORDER BY created_at DESC LIMIT ?2)",
                     params![account, KEEP],
                 )?;
                 c.execute(
-                    "DELETE FROM notifications WHERE account = ?1 AND filtered != ?3 AND id NOT IN (
-                       SELECT id FROM notifications WHERE account = ?1 AND filtered != ?3
+                    "DELETE FROM notifications WHERE account = ?1 AND kept = 0 AND filtered IS NOT ?3 AND id NOT IN (
+                       SELECT id FROM notifications WHERE account = ?1 AND kept = 0 AND filtered IS NOT ?3
                        ORDER BY created_at DESC LIMIT ?2)",
                     params![account, KEEP_FILTERED, CHECKING],
                 )
@@ -334,7 +356,7 @@ impl NotifyStore {
     pub(crate) fn judgeable(&self, account: &str) -> Result<Vec<Judgeable>> {
         self.db.with(|c| {
             c.prepare(
-                "SELECT id, type, author, signal, filtered FROM notifications
+                "SELECT id, type, author, signal, filtered, kept FROM notifications
                  WHERE account = ?1 ORDER BY created_at DESC",
             )?
             .query_map([account], |r| {
@@ -344,23 +366,24 @@ impl NotifyStore {
                     author: r.get(2)?,
                     signal: r.get(3)?,
                     filtered: r.get(4)?,
+                    kept: r.get(5)?,
                 })
             })?
             .collect()
         })
     }
 
-    pub(crate) fn set_filtered(
-        &self,
-        account: &str,
-        verdicts: &[(String, Option<&str>)],
-    ) -> Result<()> {
+    /// Save new verdicts. One that was still being checked and is now shown
+    /// counts as having arrived unfiltered.
+    pub(crate) fn set_filtered(&self, account: &str, verdicts: &[Verdict]) -> Result<()> {
         self.db.with(|c| {
             let tx = c.unchecked_transaction()?;
-            for (id, filtered) in verdicts {
+            for v in verdicts {
                 tx.execute(
-                    "UPDATE notifications SET filtered = ?3 WHERE account = ?1 AND id = ?2",
-                    params![account, id, filtered],
+                    "UPDATE notifications SET filtered = ?3,
+                       kept = kept OR ?4 OR (filtered IS ?5 AND ?3 IS NULL)
+                     WHERE account = ?1 AND id = ?2",
+                    params![account, v.id, v.filtered, v.keep, CHECKING],
                 )?;
             }
             tx.commit()
@@ -746,6 +769,137 @@ mod tests {
             "read marker never goes back"
         );
         assert_eq!(s.list("me", 10, Some(200)).unwrap().len(), 1, "paging");
+    }
+
+    fn verdict(id: String, filtered: Option<&'static str>) -> Verdict {
+        Verdict {
+            id,
+            filtered,
+            keep: false,
+        }
+    }
+
+    #[test]
+    fn a_setting_changed_and_changed_back_loses_nothing() {
+        let s = NotifyStore::new(Db::open_in_memory().unwrap()).unwrap();
+        let all: Vec<String> = (0..450).map(|i| format!("old{i}")).collect();
+        for (i, id) in all.iter().enumerate() {
+            s.insert("me", &n(id, NotifType::Reply, i as u64), 1)
+                .unwrap();
+        }
+        let set = |to| {
+            let v: Vec<_> = all.iter().map(|id| verdict(id.clone(), to)).collect();
+            s.set_filtered("me", &v).unwrap();
+        };
+        set(Some("network"));
+        // More spam than its own limit, and something ordinary.
+        for i in 0..300 {
+            let spam = n(&format!("spam{i}"), NotifType::Reply, 1000 + i);
+            s.insert_judged("me", &spam, 1, None, Some("spam")).unwrap();
+        }
+        s.insert("me", &n("new", NotifType::Reply, 2000), 1)
+            .unwrap();
+        assert_eq!(s.filtered_count("me").unwrap(), 450 + 200);
+
+        set(None);
+        s.insert("me", &n("newer", NotifType::Reply, 2001), 1)
+            .unwrap();
+        assert_eq!(s.list("me", 500, None).unwrap().len(), 452);
+        assert_eq!(s.filtered_count("me").unwrap(), 200);
+    }
+
+    #[test]
+    fn both_limits_hold_whatever_the_verdicts() {
+        let s = NotifyStore::new(Db::open_in_memory().unwrap()).unwrap();
+        for i in 0..600 {
+            s.insert("me", &n(&format!("a{i}"), NotifType::Reply, i), 1)
+                .unwrap();
+            let spam = n(&format!("s{i}"), NotifType::Reply, i);
+            s.insert_judged("me", &spam, 1, None, Some("spam")).unwrap();
+        }
+        let flipped: Vec<_> = s
+            .judgeable("me")
+            .unwrap()
+            .into_iter()
+            .map(|r| verdict(r.id, r.filtered.is_none().then_some("network")))
+            .collect();
+        assert_eq!(flipped.len(), 700);
+        s.set_filtered("me", &flipped).unwrap();
+        s.insert("me", &n("last", NotifType::Reply, 9999), 1)
+            .unwrap();
+        assert_eq!(s.judgeable("me").unwrap().len(), 700);
+    }
+
+    #[test]
+    fn a_checked_or_trusted_notification_counts_as_kept() {
+        let s = NotifyStore::new(Db::open_in_memory().unwrap()).unwrap();
+        for id in ["shown", "spam"] {
+            let c = n(id, NotifType::Reply, 1);
+            s.insert_judged("me", &c, 1, None, Some(CHECKING)).unwrap();
+        }
+        let kept = |id: &str| {
+            let rows = s.judgeable("me").unwrap();
+            rows.iter().find(|r| r.id == id).unwrap().kept
+        };
+        assert!(!kept("shown"));
+        s.set_filtered(
+            "me",
+            &[
+                verdict("shown".into(), None),
+                verdict("spam".into(), Some("spam")),
+            ],
+        )
+        .unwrap();
+        assert!(kept("shown"));
+        // Shown only because a setting changed: still counted as spam.
+        s.set_filtered("me", &[verdict("spam".into(), None)])
+            .unwrap();
+        assert!(!kept("spam"));
+        s.set_filtered(
+            "me",
+            &[Verdict {
+                keep: true,
+                ..verdict("spam".into(), None)
+            }],
+        )
+        .unwrap();
+        assert!(kept("spam"));
+    }
+
+    #[test]
+    fn upgrading_keeps_what_was_there() {
+        let db = Db::open_in_memory().unwrap();
+        db.migrate("notify", &MIGRATIONS[..2]).unwrap();
+        db.with(|c| {
+            for i in 0..500 {
+                // The oldest 300 were filtered by a setting just before the
+                // upgrade, on top of 200 that arrived filtered.
+                let filtered = (i < 300).then_some("network");
+                for (id, at, f) in [
+                    (format!("a{i}"), i, filtered),
+                    (format!("s{i}"), 1000 + i, Some("spam")),
+                ] {
+                    if id.starts_with('s') && i >= 200 {
+                        continue;
+                    }
+                    c.execute(
+                        "INSERT INTO notifications
+                           (id, account, type, kind, author, created_at, detail, received_at, filtered)
+                         VALUES (?1, 'me', 'reply', 1, 'x', ?2, '', 1, ?3)",
+                        params![id, at, f],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let s = NotifyStore::new(db).unwrap();
+        let rows = s.judgeable("me").unwrap();
+        assert_eq!(rows.len(), 700);
+        assert!(rows.iter().all(|r| r.kept == r.id.starts_with('a')));
+        let spam = n("another", NotifType::Reply, 5000);
+        s.insert_judged("me", &spam, 1, None, Some("spam")).unwrap();
+        assert_eq!(s.judgeable("me").unwrap().len(), 700);
     }
 
     #[test]
